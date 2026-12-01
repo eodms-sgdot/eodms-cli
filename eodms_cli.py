@@ -1491,7 +1491,7 @@ def _append_dds_retry_item(
     deduped_by_uuid[normalized_uuid] = current_row
 
     rows = list(deduped_by_uuid.values())
-    rows.sort(key=lambda row: str(row.get("uuid") or "").lower())
+    rows.sort(key=lambda row: str(row.get("timestamp") or "").strip() or "0000-01-01T00:00:00Z")
 
     _write_jsonl_rows_atomic(retry_path, rows)
 
@@ -2204,11 +2204,26 @@ def download_public_stac_assets(search_api, collection: str, item_uuid: str, dow
         out_name = _asset_filename(item_uuid, str(asset_name), str(href))
         out_path = _unique_destination_path(destination, out_name)
 
+        # Log initial download attempt
+        if manifest_file:
+            _record_dds_retry(
+                retry_file=manifest_file,
+                collection=collection,
+                item_uuid=item_uuid,
+                status="Downloading",
+                source="stac",
+                file_name=out_name,
+                file_path=out_path,
+                detail=f"asset={asset_name}, url={href}",
+                update_existing_only=False,
+            )
+
         click.echo(f"Downloading asset '{asset_name}'...")
         try:
             with urlopen(str(href)) as resp:
                 total_size = int(resp.headers.get('content-length', 0))
                 downloaded = 0
+                http_status_code = resp.status
                 
                 with open(out_path, "wb") as out_f:
                     if total_size > 0:
@@ -2226,23 +2241,44 @@ def download_public_stac_assets(search_api, collection: str, item_uuid: str, dow
                             if not chunk:
                                 break
                             out_f.write(chunk)
+        except KeyboardInterrupt:
+            # Gracefully handle Ctrl+C with partial download tracking
+            file_size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+            click.echo(f"\nDownload interrupted by user: '{asset_name}'")
+            if manifest_file:
+                _record_dds_retry(
+                    retry_file=manifest_file,
+                    collection=collection,
+                    item_uuid=item_uuid,
+                    status="DownloadInterrupted",
+                    http_response_code=http_status_code if 'http_status_code' in locals() else None,
+                    source="stac",
+                    file_name=out_name,
+                    file_path=out_path,
+                    detail=f"asset={asset_name}, partial_size={file_size}, url={href}",
+                    update_existing_only=False,
+                )
+            raise
         except Exception as exc:
             click.echo(f"Failed to download asset '{asset_name}': {exc}")
+            http_code = _extract_http_status_code(exc)
             if manifest_file:
                 _record_dds_retry(
                     retry_file=manifest_file,
                     collection=collection,
                     item_uuid=item_uuid,
                     status="AssetDownloadError",
+                    http_response_code=http_code,
                     source="stac",
                     file_name=out_name,
                     file_path=out_path,
-                    detail=str(exc),
+                    detail=f"asset={asset_name}, error={str(exc)}, url={href}",
                     update_existing_only=False,
                 )
             continue
 
         downloaded_count += 1
+        file_size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
         click.echo(f"Saved asset to {os.path.abspath(out_path)}")
         if manifest_file:
             _record_dds_retry(
@@ -2250,9 +2286,11 @@ def download_public_stac_assets(search_api, collection: str, item_uuid: str, dow
                 collection=collection,
                 item_uuid=item_uuid,
                 status="Downloaded",
+                http_response_code=http_status_code if 'http_status_code' in locals() else 200,
                 source="stac",
                 file_name=out_name,
                 file_path=out_path,
+                detail=f"asset={asset_name}, size={file_size}, url={href}",
                 update_existing_only=False,
             )
 
