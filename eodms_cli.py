@@ -1889,7 +1889,7 @@ def download_dds_item(dds_api, collection: str, item_uuid: str, download_dir: st
 
 def _is_public_asset_collection(collection: str) -> bool:
     normalized = str(collection or "").strip().lower()
-    return normalized in {"rcm-ard", "sentinel-1", "sentinel-2"}
+    return normalized in {"rcm-ard", "sentinel-1", "sentinel-2", "sentinel-3"}
 
 
 def _asset_filename(item_uuid: str, asset_name: str, href: str) -> str:
@@ -2158,6 +2158,7 @@ def download_http_cart_directory(
 
 def download_public_stac_assets(search_api, collection: str, item_uuid: str, download_dir: str,
                                 manifest_file: Optional[str] = None) -> int:
+    click.echo(f"Retrieving STAC item: collection={collection}, uuid={item_uuid}")
     item_info = search_api.get_item(collection, item_uuid)
     if item_info is None:
         click.echo(f"Item not found: collection={collection}, uuid={item_uuid}")
@@ -2205,12 +2206,26 @@ def download_public_stac_assets(search_api, collection: str, item_uuid: str, dow
 
         click.echo(f"Downloading asset '{asset_name}'...")
         try:
-            with urlopen(str(href)) as resp, open(out_path, "wb") as out_f:
-                while True:
-                    chunk = resp.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    out_f.write(chunk)
+            with urlopen(str(href)) as resp:
+                total_size = int(resp.headers.get('content-length', 0))
+                downloaded = 0
+                
+                with open(out_path, "wb") as out_f:
+                    if total_size > 0:
+                        with click.progressbar(length=total_size, label="Progress", show_percent=True) as pbar:
+                            while True:
+                                chunk = resp.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                out_f.write(chunk)
+                                downloaded += len(chunk)
+                                pbar.update(len(chunk))
+                    else:
+                        while True:
+                            chunk = resp.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
         except Exception as exc:
             click.echo(f"Failed to download asset '{asset_name}': {exc}")
             if manifest_file:
@@ -2252,6 +2267,8 @@ def download_public_stac_assets(search_api, collection: str, item_uuid: str, dow
                 source="stac",
                 update_existing_only=False,
             )
+    else:
+        click.echo(f"Downloaded {downloaded_count} asset(s) for collection={collection}, uuid={item_uuid}")
 
     return downloaded_count
 
