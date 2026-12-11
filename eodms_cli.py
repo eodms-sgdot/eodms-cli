@@ -615,6 +615,24 @@ def _get_tsv_order_key_column(fieldnames: List[str]) -> Optional[str]:
     )
 
 
+def _build_input_queryable_filter(
+    row: Dict[str, Any], queryable_fields: List[str]
+) -> Optional[str]:
+    predicates = []
+    for field_name in queryable_fields:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_:.]*", field_name):
+            raise click.ClickException(
+                f"Input column '{field_name}' is not a valid CQL2 queryable name."
+            )
+        value = str(row.get(field_name) or "").strip()
+        if value:
+            predicates.append(
+                f"{field_name} = {_quote_cql2_text_string(value)}"
+            )
+
+    return " AND ".join(predicates) if predicates else None
+
+
 def _get_tsv_datetime_column(fieldnames: List[str]) -> Optional[str]:
     normalized = {str(name).strip().lower(): name for name in fieldnames}
     return (
@@ -644,8 +662,8 @@ def _extract_item_title(item: Dict[str, Any]) -> Optional[str]:
 def _build_enriched_row(row: Dict[str, Any], matched_items_list: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Consolidate all matched items for an order_key into a single row.
 
-    uuid and spatial_resolution are ';'-joined across all hits; geometry and
-    timestamp are taken from the first hit only.
+    UUIDs and spatial resolutions are ';'-joined across all hits; geometry
+    and timestamp are taken from the first hit only.
     """
     enriched_row = dict(row)
     enriched_row["uuids"] = ""
@@ -659,9 +677,7 @@ def _build_enriched_row(row: Dict[str, Any], matched_items_list: List[Dict[str, 
         item_uuid = _extract_item_uuid(matched_item)
         if item_uuid is not None:
             uuids.append(str(item_uuid))
-        item_spatial_res = _extract_search_spatial_resolution(matched_item)
-        if item_spatial_res is not None:
-            spatial_resolutions.append(str(item_spatial_res))
+        spatial_resolutions.extend(_extract_search_spatial_resolutions(matched_item))
         if index == 0:
             item_geometry = matched_item.get("geometry") if isinstance(matched_item, dict) else None
             if isinstance(item_geometry, dict):
@@ -734,9 +750,9 @@ def _extract_search_dates_for_row(datetime_value: str) -> List[str]:
     return dates
 
 
-def _extract_search_spatial_resolution(item: Dict[str, Any]) -> Optional[str]:
+def _extract_search_spatial_resolutions(item: Dict[str, Any]) -> List[str]:
     if not isinstance(item, dict):
-        return None
+        return []
 
     props = item.get("properties")
     containers = [item]
@@ -746,10 +762,18 @@ def _extract_search_spatial_resolution(item: Dict[str, Any]) -> Optional[str]:
     for container in containers:
         for key, value in container.items():
             normalized_key = re.sub(r"[^a-z0-9]", "", str(key).lower())
-            if normalized_key == "spatialresolution" and value is not None and str(value).strip():
-                return str(value)
+            if normalized_key != "spatialresolution" or value is None:
+                continue
+            values = value if isinstance(value, (list, tuple)) else [value]
+            resolutions = [
+                str(resolution).strip()
+                for resolution in values
+                if resolution is not None and str(resolution).strip()
+            ]
+            if resolutions:
+                return resolutions
 
-    return None
+    return []
 
 
 def _extract_search_timestamp(item: Dict[str, Any]) -> Optional[str]:
@@ -3528,7 +3552,7 @@ def napl_order_cmd(
 @click.option("--aoi", required=False, default=None, type=click.Path(exists=True),
               help="Path to geospatial AOI file with 1-5 polygons.")
 @click.option("--input", "input_file", required=False, default=None, type=click.Path(exists=True),
-              help="Input CSV/TSV with search columns; requires --collection and --output.")
+              help="Input CSV/TSV with exact queryable-name headers; requires --collection and --output.")
 @click.option("--output", "-o", required=False, default=None,
               help="Output file path (GeoJSON or TSV).")
 @click.option("--env", "-e", required=False, default="prod",
@@ -3683,10 +3707,23 @@ def search_cmd(
 
         input_fields, input_rows = _read_tabular_rows(input_file)
         order_key_column = _get_tsv_order_key_column(input_fields)
-        if not order_key_column:
-            raise click.ClickException(
-                "Input file must contain an order_key/order_keys column."
+        enrichment_field_names = {
+            "uuids", "geometry", "spatial_resolution", "timestamp",
+        }
+        queryable_fields = [
+            field_name for field_name in input_fields
+            if str(field_name).strip().lower() not in enrichment_field_names
+        ]
+        has_additional_queryables = any(
+            field_name != order_key_column for field_name in queryable_fields
+        )
+        queryable_mapping = (
+            not order_key_column
+            or (
+                str(order_key_column).strip().lower() == "order_key"
+                and has_additional_queryables
             )
+        )
 
         search_api = make_search(aaa_api, env)
         output_fields = list(input_fields)
@@ -3705,41 +3742,72 @@ def search_cmd(
             row["spatial_resolution"] = ""
             row["timestamp"] = ""
 
-        # Process rows in chunks; all hits for an order_key are consolidated into a single row
+        # Process rows in chunks; all hits for a search input are consolidated into one row.
         output_rows: List[Dict[str, Any]] = []
-        for chunk_idx in range(0, total_rows, chunk_size):
-            chunk_end = min(chunk_idx + chunk_size, total_rows)
-            chunk_rows = input_rows[chunk_idx:chunk_end]
-
-            chunk_order_keys = [
-                str(row.get(order_key_column) or "").strip()
-                for row in chunk_rows
-                if str(row.get(order_key_column) or "").strip()
+        if queryable_mapping:
+            queryable_fields = [
+                field_name for field_name in queryable_fields
+                if str(field_name).strip().lower() not in enrichment_field_names
             ]
-
-            if chunk_order_keys:
-                items_by_order_key = _search_items_by_order_keys(
-                    search_api, collection, chunk_order_keys, chunk_size=100,
-                    additional_filter=filter_text,
+            for chunk_idx in range(0, total_rows, chunk_size):
+                chunk_end = min(chunk_idx + chunk_size, total_rows)
+                for row in input_rows[chunk_idx:chunk_end]:
+                    row_filter = _build_input_queryable_filter(row, queryable_fields)
+                    if not row_filter:
+                        output_rows.append(row)
+                        continue
+                    if filter_text:
+                        row_filter = f"({row_filter}) AND ({filter_text})"
+                    matched_items_list = _search_items_by_filter(
+                        search_api, collection, row_filter, limit=1000
+                    )
+                    if matched_items_list:
+                        output_rows.append(_build_enriched_row(row, matched_items_list))
+                        matched_count += 1
+                    else:
+                        output_rows.append(row)
+                click.echo(f"Processed rows {chunk_idx + 1} to {chunk_end} of {total_rows}...")
+        else:
+            if not order_key_column:
+                raise click.ClickException(
+                    "Input file must contain an order_key/order_keys column."
                 )
 
-                for row in chunk_rows:
-                    order_key_val = str(row.get(order_key_column) or "").strip()
-                    if not order_key_val:
-                        output_rows.append(row)
-                        continue
-                    matched_items_list = items_by_order_key.get(order_key_val, [])
-                    if not matched_items_list:
-                        output_rows.append(row)
-                        continue
-                    output_rows.append(_build_enriched_row(row, matched_items_list))
-                    matched_count += 1
+            for chunk_idx in range(0, total_rows, chunk_size):
+                chunk_end = min(chunk_idx + chunk_size, total_rows)
+                chunk_rows = input_rows[chunk_idx:chunk_end]
 
-            click.echo(f"Processed rows {chunk_idx + 1} to {chunk_end} of {total_rows}...")
+                chunk_order_keys = [
+                    str(row.get(order_key_column) or "").strip()
+                    for row in chunk_rows
+                    if str(row.get(order_key_column) or "").strip()
+                ]
+
+                if chunk_order_keys:
+                    items_by_order_key = _search_items_by_order_keys(
+                        search_api, collection, chunk_order_keys, chunk_size=100,
+                        additional_filter=filter_text,
+                    )
+
+                    for row in chunk_rows:
+                        order_key_val = str(row.get(order_key_column) or "").strip()
+                        if not order_key_val:
+                            output_rows.append(row)
+                            continue
+                        matched_items_list = items_by_order_key.get(order_key_val, [])
+                        if not matched_items_list:
+                            output_rows.append(row)
+                            continue
+                        output_rows.append(_build_enriched_row(row, matched_items_list))
+                        matched_count += 1
+
+                click.echo(f"Processed rows {chunk_idx + 1} to {chunk_end} of {total_rows}...")
 
         # Second pass: retry unmatched rows
-        unmatched_rows = [row for row in output_rows if not str(row.get("uuids") or "").strip()]
-        if unmatched_rows:
+        unmatched_rows = [
+            row for row in output_rows if not str(row.get("uuids") or "").strip()
+        ]
+        if unmatched_rows and not queryable_mapping:
             matched_rows = [row for row in output_rows if str(row.get("uuids") or "").strip()]
             unmatched_order_keys = [
                 str(row.get(order_key_column) or "").strip()
@@ -3775,14 +3843,16 @@ def search_cmd(
             click.echo(
                 f"Saved {feature_count} feature(s) to {output_abs}; "
                 f"processed {total_rows} input row(s) in chunks of {chunk_size}; "
-                f"matched {matched_count} order_key(s)."
+                f"matched {matched_count} "
+                f"{'input row(s)' if queryable_mapping else 'order_key(s)'}."
             )
         else:
             _write_tabular_rows(output, output_fields, output_rows)
             click.echo(
                 f"Saved {len(output_rows)} row(s) to {output_abs}; "
                 f"processed {total_rows} input row(s) in chunks of {chunk_size}; "
-                f"matched {matched_count} order_key(s)."
+                f"matched {matched_count} "
+                f"{'input row(s)' if queryable_mapping else 'order_key(s)'}."
             )
         return
 

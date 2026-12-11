@@ -1043,14 +1043,14 @@ class TestEodmsCli(unittest.TestCase):
             self.assertIn("MATCH_ONE", fake_search.calls[0]["filter"])
             self.assertIn("MISS_ONE", fake_search.calls[0]["filter"])
 
-    def test_search_input_writes_spatial_resolution_from_result(self):
+    def test_search_input_writes_list_spatial_resolutions_from_result(self):
         class FakeSearchApi:
             def stac_search(self, collections, limit, filter, filter_lang):
                 return [{
                     "id": "uuid-800",
                     "properties": {
                         "order_key": "A2133_036",
-                        "spatialResolution": 800,
+                        "spatial_resolution": [800, 2032],
                     },
                 }]
 
@@ -1070,7 +1070,7 @@ class TestEodmsCli(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, msg=result.output)
             with open("output.csv", "r", encoding="utf-8", newline="") as out_f:
                 rows = list(csv.DictReader(out_f))
-            self.assertEqual("800", rows[0]["spatial_resolution"])
+            self.assertEqual("800;2032", rows[0]["spatial_resolution"])
 
     def test_search_input_consolidates_multiple_hits_into_one_row(self):
         class FakeSearchApi:
@@ -1123,22 +1123,78 @@ class TestEodmsCli(unittest.TestCase):
             self.assertEqual("1924-07-01T00:00:00+00:00", rows[0]["timestamp"])
             self.assertEqual(json.dumps({"type": "Polygon", "coordinates": [[[0, 0]]]}, separators=(",", ":")), rows[0]["geometry"])
 
-    def test_search_input_requires_order_key_column(self):
+    def test_search_input_maps_csv_columns_to_queryables(self):
+        class FakeSearchApi:
+            def __init__(self):
+                self.filters = []
+
+            def stac_search(self, collections, limit, filter, filter_lang):
+                self.filters.append(filter)
+                return [{
+                    "id": "uuid-15492",
+                    "geometry": {"type": "Point", "coordinates": [0, 0]},
+                    "properties": {
+                        "order_key": "A15492_033",
+                        "spatial_resolution": "30",
+                        "datetime": "2026-06-09T12:00:00Z",
+                    },
+                }]
+
+        fake_search = FakeSearchApi()
         with self.runner.isolated_filesystem():
             with open("input.csv", "w", encoding="utf-8", newline="") as in_f:
-                writer = csv.DictWriter(in_f, fieldnames=["ROLL", "PHOTO"])
+                writer = csv.DictWriter(
+                    in_f,
+                    fieldnames=["rollNumber", "photoNumber", "order_key", "productFormat"],
+                )
                 writer.writeheader()
-                writer.writerow({"ROLL": "A2133", "PHOTO": "36"})
+                writer.writerow({
+                    "rollNumber": "A15492",
+                    "photoNumber": "0033",
+                    "order_key": "A15492_033",
+                    "productFormat": "TIFF",
+                })
 
             with patch("eodms_cli.resolve_credentials", return_value=(None, None)), \
-                 patch("eodms_cli.make_aaa", return_value=None):
+                 patch("eodms_cli.make_aaa", return_value=None), \
+                 patch("eodms_cli.make_search", return_value=fake_search):
+                result = self.runner.invoke(cli, [
+                    "search", "--input", "input.csv", "--collection", "NAPL",
+                    "--output", "output.csv",
+                ])
+
+            self.assertEqual(result.exit_code, 0, msg=result.output)
+            self.assertEqual(
+                "rollNumber = 'A15492' AND photoNumber = '0033' "
+                "AND order_key = 'A15492_033' AND productFormat = 'TIFF'",
+                fake_search.filters[0],
+            )
+            with open("output.csv", "r", encoding="utf-8", newline="") as out_f:
+                rows = list(csv.DictReader(out_f))
+            self.assertEqual("0033", rows[0]["photoNumber"])
+            self.assertEqual("uuid-15492", rows[0]["uuids"])
+            self.assertIn("matched 1 input row(s)", result.output)
+
+    def test_search_input_rejects_invalid_queryable_header(self):
+        with self.runner.isolated_filesystem():
+            with open("input.csv", "w", encoding="utf-8", newline="") as in_f:
+                writer = csv.DictWriter(in_f, fieldnames=["bad field"])
+                writer.writeheader()
+                writer.writerow({"bad field": "value"})
+
+            with patch("eodms_cli.resolve_credentials", return_value=(None, None)), \
+                 patch("eodms_cli.make_aaa", return_value=None), \
+                 patch("eodms_cli.make_search", return_value=object()):
                 result = self.runner.invoke(cli, [
                     "search", "--input", "input.csv", "--collection", "NAPL",
                     "--output", "output.csv",
                 ])
 
             self.assertNotEqual(result.exit_code, 0)
-            self.assertIn("Input file must contain an order_key/order_keys column.", result.output)
+            self.assertIn(
+                "Input column 'bad field' is not a valid CQL2 queryable name.",
+                result.output,
+            )
 
     def test_uuid2record_clears_accumulated_rapi_results(self):
         class FakeSearchApi:

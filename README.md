@@ -535,6 +535,17 @@ Using unauthenticated catalog: https://www.eodms-sgdot.nrcan-rncan.gc.ca/search
       * polarization (string) e.g. polarization = 'CH CV' | constraints: enum=[CH CV, HH, HH HV, HH HV VH VV, HH VV, ...]
 ```
 
+For row-based searches, `--input` accepts CSV or TSV files whose headers exactly match the collection's queryable names. Each non-empty cell becomes an equality condition, and conditions in a row are combined with `AND`. The original row is retained and enriched with matching item details. Order-key-only input continues to use the batched order-key search.
+
+```csv
+rollNumber,photoNumber,order_key,productFormat
+A15492,0033,A15492_033,TIFF
+```
+
+```bash
+python eodms_cli.py search --input photos.csv --collection NAPL --output matches.csv
+```
+
 How about some high-res 5-metre...
 
 ```bash
