@@ -6,6 +6,8 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from click.testing import CliRunner
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from eodms_prompt import Prompter, cli
@@ -168,6 +170,11 @@ class TestPromptOrderKeys(unittest.TestCase):
         self.assertTrue(prompter.params["no_order"])
         self.assert_submitted(prompter, ["12345"])
 
+    def test_selected_environment_survives_prompt(self):
+        prompter = self.run_prompt(
+            "RCMImageProducts:12345", env="staging")
+        self.assertEqual(prompter.params["env"], "staging")
+
     def test_record_lookup_preserves_matches_for_all_keys(self):
         eod = Mock()
         eod._search_stac.return_value = [self.stac_item]
@@ -320,6 +327,198 @@ class TestPromptOrderKeys(unittest.TestCase):
             eod.eodms_rapi.search.call_args.kwargs["dates"],
             [{"start": "20211011_025202", "end": "20211011_030100"}],
         )
+
+
+class TestPromptStacFilters(unittest.TestCase):
+    def setUp(self):
+        self.eod = EodmsUtils.__new__(EodmsUtils)
+        self.eod.max_results = 1000
+        self.eod.search_api = Mock()
+        self.eod.search_api.stac_search.return_value = []
+        self.eod.get_colour = Mock(return_value="")
+        self.eod.get_full_collid = lambda coll: coll
+        self.eod.get_collid_by_name = lambda coll: coll
+        self.eod.get_available_fields = Mock(return_value={"results": {
+            "beam_mode_type": {
+                "type": "string", "enum": ["Medium Resolution 16m"],
+            },
+            "beam_mnemonic": {"type": "string"},
+            "sar:polarizations": {"type": "array", "enum": ["HH HV", "HH HV VH VV"]},
+            "product:type": {"type": "string", "enum": ["GRD", "SLC"]},
+            "sat:relative_orbit": {"type": "integer"},
+        }})
+        self.eod.operators = ['=', '<', '>', '<>', '<=', '>=', ' LIKE ']
+        self.eod.logger = Mock()
+        self.eod.print_msg = Mock()
+
+    def test_reported_prompt_filters_reach_stac(self):
+        prompter = Prompter(self.eod, Mock(), {"collections": ["RCMImageProducts"]})
+        filters = prompter.ask_filter(
+            "RCMImageProducts.beam_mode_type = Medium resolution 16m,"
+            "RCMImageProducts.beam_mnemonic=16M5|16M6,"
+            "RCMImageProducts.sar:polarizations=HH HV|HH HV VH VV,"
+            "RCMImageProducts.product:type=GRD")
+        with patch("scripts.utils.image.ImageList"):
+            self.eod.query_entries(["RCMImageProducts"], filters=filters)
+
+        self.assertEqual(
+            self.eod.search_api.stac_search.call_args.kwargs["filter"],
+            "beam_mode_type = 'Medium Resolution 16m' AND "
+            "(beam_mnemonic = '16M5' OR beam_mnemonic = '16M6') AND "
+            "(sar:polarizations = 'HH HV' OR sar:polarizations = 'HH HV VH VV') AND "
+            "product:type = 'GRD'",
+        )
+        self.assertEqual(
+            self.eod.search_api.stac_search.call_args.kwargs["filter_lang"],
+            "cql2-text")
+
+    def test_legacy_literals_and_operators(self):
+        result = self.eod._parse_filters([
+            "sat:relative_orbit>=12",
+            "beam_mnemonic LIKE 'O''Brien%'",
+        ], "RCMImageProducts")
+        self.assertEqual(
+            result, "sat:relative_orbit >= 12 AND beam_mnemonic LIKE 'O''Brien%'")
+
+    def test_invalid_filters_stop_the_search(self):
+        for expression in ["unknown=foo", "beam_mnemonic=", "beam_mnemonic=16M5|",
+                           "sat:relative_orbit=abc", "beam_mnemonic CONTAINS x"]:
+            with self.subTest(expression=expression):
+                with self.assertRaises(ValueError), patch("scripts.utils.image.ImageList"):
+                    self.eod.query_entries(
+                        ["RCMImageProducts"],
+                        filters={"RCMImageProducts": [expression]})
+                self.eod.search_api.stac_search.assert_not_called()
+
+    def test_missing_queryables_and_non_text_filter_fail_closed(self):
+        self.eod.get_available_fields.return_value = None
+        with self.assertRaisesRegex(ValueError, "queryables"):
+            self.eod._parse_filters(["beam_mnemonic=16M5"], "RCMImageProducts")
+        with self.assertRaisesRegex(TypeError, "CQL2 text"):
+            self.eod._search_stac("RCMImageProducts", {"beam_mnemonic": ("=", ["16M5"])})
+        self.eod.search_api.stac_search.assert_not_called()
+
+    def test_multiple_collections_do_not_duplicate_prefixed_filters(self):
+        prompter = Prompter(
+            self.eod, Mock(), {"collections": ["RCMImageProducts", "Other"]})
+        filters = prompter.ask_filter(
+            "RCMImageProducts.beam_mnemonic=16M5,Other.beam_mnemonic=16M6")
+        self.assertEqual(filters, {
+            "RCMImageProducts": ["beam_mnemonic=16M5"],
+            "Other": ["beam_mnemonic=16M6"],
+        })
+
+    def test_filters_for_unselected_collection_are_rejected(self):
+        self.eod.exit_cli = Mock(side_effect=SystemExit)
+        prompter = Prompter(
+            self.eod, Mock(), {"collections": ["RCMImageProducts"]})
+        with self.assertRaises(SystemExit):
+            prompter.ask_filter("Other.beam_mnemonic=16M5")
+        self.eod.search_api.stac_search.assert_not_called()
+
+    def test_raw_cql_and_unfiltered_search_are_preserved(self):
+        for filters, expected in [({"RCMImageProducts": "beam_mnemonic LIKE '16M%'"},
+                                   "beam_mnemonic LIKE '16M%'"),
+                                  (None, None)]:
+            with self.subTest(filters=filters), patch("scripts.utils.image.ImageList"):
+                self.eod.query_entries(["RCMImageProducts"], filters=filters)
+                self.assertEqual(
+                    self.eod.search_api.stac_search.call_args.kwargs.get("filter"),
+                    expected)
+
+    def test_multiple_aoi_search_receives_cql_text(self):
+        self.eod.log_parameters = Mock()
+        self.eod._set_result_fn = Mock(return_value="start")
+        self.eod.parse_max = Mock(return_value=(10, None))
+        self.eod._parse_dates = Mock(return_value=None)
+        self.eod.search_api.search_multiple_geometries.side_effect = \
+            RuntimeError("search reached")
+        with self.assertRaisesRegex(RuntimeError, "search reached"):
+            EodmsProcess.search_order_download(self.eod, {
+                "collections": ["RCMImageProducts"],
+                "input_val": [{"wkt": "polygon1"}, {"wkt": "polygon2"}],
+                "filters": {"RCMImageProducts": ["beam_mnemonic=16M5"]},
+            })
+        self.assertEqual(
+            self.eod.search_api.search_multiple_geometries.call_args.kwargs["filter_text"],
+            "beam_mnemonic = '16M5'")
+
+
+class TestPromptEnvironment(unittest.TestCase):
+    def test_environment_option_routes_and_preserves_selection(self):
+        config = {
+            "download_path": ".", "res_path": ".", "log_path": ".",
+            "timeout_query": 1, "timeout_order": 1, "keep_results": True,
+            "keep_downloads": True, "colourize": False, "max_results": 10,
+            "order_check_date": "3 days", "download_attempts": 1,
+            "concurrent_downloads": 1, "log_datefmt": "", "log_level": 20,
+        }
+        cases = [
+            ({}, [], None, "prod"),
+            ({"EODMS_STAGING_DOMAIN": "https://stage.example"}, [],
+             None, "prod"),
+            ({"EODMS_STAGING_DOMAIN": "https://stage.example"}, ["--env", "prod"],
+             None, "prod"),
+            ({"EODMS_STAGING_DOMAIN": "https://stage.example"}, ["-e", "staging"],
+             "https://stage.example", "staging"),
+        ]
+        for environ, args, expected_domain, expected_env in cases:
+            with self.subTest(environ=environ, args=args), \
+                 patch.dict(os.environ, environ, clear=True), \
+                 patch("eodms_prompt.os.system"), \
+                 patch("eodms_prompt.config_util.ConfigUtils"), \
+                 patch("eodms_prompt.get_configuration_values", return_value=config), \
+                 patch("eodms_prompt.setup_logger"), \
+                 patch("eodms_prompt.eod_util.EodmsProcess") as process_factory, \
+                 patch("eodms_prompt.Prompter") as prompter, \
+                 patch("eodms_prompt.min_rapi_version", "0"), \
+                 patch("eodms_prompt.eodmsrapi_recent", "0"):
+                result = CliRunner().invoke(cli, args)
+                self.assertEqual(result.exit_code, 0, result.output)
+                process_call = next(
+                    call for call in process_factory.call_args_list
+                    if "eodms_domain" in call.kwargs)
+                self.assertEqual(process_call.kwargs["eodms_domain"], expected_domain)
+                self.assertEqual(prompter.call_args.args[2]["env"], expected_env)
+
+                prompter.return_value.prompt.side_effect = ValueError("Invalid filter")
+                process_factory.return_value.exit_cli.side_effect = SystemExit(1)
+                failed = CliRunner().invoke(cli, args)
+                self.assertEqual(failed.exit_code, 1)
+                process_factory.return_value.print_msg.assert_called()
+
+    def test_staging_without_domain_is_rejected(self):
+        with patch.dict(os.environ, {}, clear=True):
+            result = CliRunner().invoke(cli, ["--env", "staging"])
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("requires EODMS_STAGING_DOMAIN", result.output)
+
+    def test_services_use_selected_environment(self):
+        for domain, environment in [(None, "prod"), ("https://stage.example", "staging")]:
+            with self.subTest(environment=environment), \
+                 patch("scripts.utils.EODMSRAPI") as rapi, \
+                 patch("scripts.utils.aaa.AAA_API") as aaa_factory, \
+                 patch("scripts.utils.dds.DDS_API") as dds_factory, \
+                 patch("scripts.utils.Search_API") as search_factory:
+                eod = EodmsUtils.__new__(EodmsUtils)
+                eod.eodms_domain = domain
+                eod.version = "test"
+                eod.create_session("user", "password")
+                aaa_factory.assert_called_once_with("user", "password", environment=environment)
+                dds_factory.assert_called_once_with(aaa_factory.return_value, environment=environment)
+                search_factory.assert_called_once_with(
+                    aaa_api=aaa_factory.return_value, environment=environment)
+                if domain:
+                    rapi.return_value.set_root_url.assert_called_once_with(
+                        domain + "/wes/rapi")
+                else:
+                    rapi.return_value.set_root_url.assert_not_called()
+
+    def test_replay_includes_environment(self):
+        prompter = Prompter(Mock(), Mock(), {"process": "full", "env": "staging"})
+        with cli.make_context("prompt", []):
+            syntax = prompter.build_syntax()
+        self.assertIn("-e staging", syntax)
 
 
 class TestSarToolboxNoSubmit(unittest.TestCase):

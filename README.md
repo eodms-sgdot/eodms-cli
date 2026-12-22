@@ -120,6 +120,24 @@ For example, to inspect an existing request without submitting:
 
 For non-interactive runs, combine the needed arguments with `--silent`.
 
+Use `--env prod` or `--env staging` to select the environment for search,
+authentication, ordering and downloads. Staging requires the
+`EODMS_STAGING_DOMAIN` environment variable. Production is the default even
+when that variable is set. The generated re-run command includes the selected
+environment.
+
+For prompt searches, `-f` accepts comma-separated collection-prefixed
+predicates. Separate alternative values for a field with `|`; alternatives
+are ORed, while different predicates are ANDed. For example:
+
+```powershell
+py eodms_prompt.py --collections RCMImageProducts -r full -f "RCMImageProducts.beam_mnemonic=16M5|16M6,RCMImageProducts.sar:polarizations=HH HV|HH HV VH VV" --silent
+```
+
+Use the collection's advertised STAC queryable names and include an explicit
+`product:type` predicate when restricting product types. Invalid legacy
+filters stop the search instead of being silently omitted.
+
 Order a known UUID from a collection:
 
 ```bash
@@ -422,6 +440,34 @@ Found 20 item(s).
 Saved 20 item(s) to rcm.geojson
 ```
 
+Use `--trim` to filter result attributes locally, including attributes that
+are not advertised as catalog queryables. It accepts CQL2-style comparisons
+(`=`, `<>`, `<`, `<=`, `>`, `>=`), `AND`, `OR`, and parentheses. Quote
+strings with single quotes (escape an apostrophe by doubling it). Values may
+also be numbers, booleans, ISO dates or timestamps, `DATE('YYYY-MM-DD')`, or
+`TIMESTAMP('...')`. Unqualified attribute names refer to feature properties,
+then top-level feature fields. Missing or null attributes do not match.
+Datetime values without a timezone are treated as UTC.
+
+For a new search, `--filter` applies on the server and `--trim` applies after
+the results are fetched; `--limit` limits the fetched results, not the number
+remaining after trimming:
+
+```powershell
+py eodms_cli.py search -c rcm-ard --anonymous -l 1000 --trim "created > 2026-11-01" -o trimmed.geojson
+```
+
+To trim an existing FeatureCollection without contacting the catalog, supply
+its GeoJSON path as `--input` and a different output path:
+
+```powershell
+py eodms_cli.py search --input rcm-ard_jun01_dec21.geojson --trim "created > DATE('2026-11-01')" --output trimmed.geojson
+```
+
+Local GeoJSON trimming loads the entire file into memory. Unsupported
+expressions and incompatible attribute types produce an error rather than
+silently filtering results.
+
 Take a look...
 
 ```json
@@ -512,7 +558,7 @@ py eodms_cli.py napl order --items-file order.json
 
 The confirmation prompt shows line and unit totals. Successful responses display the readable integer `order_number` as `Order ID`, with a backend UUID fallback for older services. The full JSON response retains both identifiers when available.
 
-Use the option values exactly as returned by `napl options` (`media_type` and `file_format` are text; `image_resolution` is dpi). The command requests confirmation before submission; `--yes` skips that prompt. It obtains an AAA access token through `eodms-py` and resolves the service host from the same `--env` setting used by AAA, DDS, and Processing. The NAPL route is relative to that host at `/napl/v1`; staging is the default and routes notifications to the configured test mailbox. Do not use staging for production orders. `--idempotency-key` can be supplied to safely retry the same request.
+Use the option values exactly as returned by `napl options` (`media_type` and `file_format` are text; `image_resolution` is dpi). The command requests confirmation before submission; `--yes` skips that prompt. It obtains an AAA access token through `eodms-py` and resolves the service host from the same `--env` setting used by AAA, DDS, and Processing. The NAPL route is relative to that host at `/napl/v1`; production is the default. Use `--env staging` for staging, which routes notifications to the configured test mailbox. `--idempotency-key` can be supplied to safely retry the same request.
 ```
 
 Tighten by collection-specifics. What are the queryables?
@@ -535,7 +581,7 @@ Using unauthenticated catalog: https://www.eodms-sgdot.nrcan-rncan.gc.ca/search
       * polarization (string) e.g. polarization = 'CH CV' | constraints: enum=[CH CV, HH, HH HV, HH HV VH VV, HH VV, ...]
 ```
 
-For row-based searches, `--input` accepts CSV or TSV files whose headers exactly match the collection's queryable names. Each non-empty cell becomes an equality condition, and conditions in a row are combined with `AND`. The original row is retained and enriched with matching item details. Order-key-only input continues to use the batched order-key search.
+For row-based searches, `--input` accepts CSV or TSV files whose headers exactly match the collection's queryable names. Each non-empty cell becomes an equality condition, and conditions in a row are combined with `AND`. A returned item must have a non-empty `order_key` to count as a match; items without one are ignored. The original row is retained and enriched with qualifying item details. Order-key-only input continues to use the batched order-key search.
 
 ```csv
 rollNumber,photoNumber,order_key,productFormat
@@ -544,6 +590,24 @@ A15492,0033,A15492_033,TIFF
 
 ```bash
 python eodms_cli.py search --input photos.csv --collection NAPL --output matches.csv
+```
+
+Use `--chunk-size` to set how many input rows are processed at a time. If
+omitted, the command uses `Search.input_chunk_size` from `config.ini`.
+
+```bash
+python eodms_cli.py search --input photos.csv --chunk-size 25 --collection NAPL --output matches.csv
+```
+
+To retry a previous CSV/TSV result, use `--retry-unmatched`. Only rows with
+empty `uuids` are searched; existing matches and row order are retained. The
+command reports each newly matched row and a summary. Use CSV or TSV output
+to retain rows that still have no matches. Results created before the
+`order_key` requirement may contain UUIDs for items without an order key;
+rerun those files without `--retry-unmatched` to recheck every row.
+
+```bash
+py eodms_cli.py search --input matches.csv --retry-unmatched --collection NAPL --output retried.csv
 ```
 
 How about some high-res 5-metre...

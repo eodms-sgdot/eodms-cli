@@ -650,35 +650,31 @@ class Prompter:
 
             filt_dict = {}
 
-            for coll in self.params['collections']:
-                # Split filters by comma
-                filt_lst = filters.split(',')
-                for f in filt_lst:
-                    f = f.strip('"')
-                    if f == '':
-                        continue
-                    if f.find('.') > -1:
-                        coll, filt_items = f.split('.')
-                        filt_items = self.eod.validate_filters(filt_items,
-                                                               coll)
-                        if not filt_items:
-                            self.eod.exit_cli(1)
-                        coll_id = self.eod.get_full_collid(coll)
-                        if coll_id in filt_dict.keys():
-                            coll_filters = filt_dict.get(coll_id)
-                        else:
-                            coll_filters = []
-                        coll_filters.append(
-                            filt_items.replace('"', '').replace("'", ''))
-                        filt_dict[coll_id] = coll_filters
-                    else:
+            for f in filters.split(','):
+                f = f.strip()
+                if not f:
+                    continue
+                prefix = re.match(r'^([A-Za-z_][A-Za-z0-9_-]*)\.(.+)$', f)
+                if prefix:
+                    coll, filt_items = prefix.groups()
+                    filt_items = self.eod.validate_filters(filt_items, coll)
+                    if not filt_items:
+                        self.eod.exit_cli(1)
+                    coll_id = self.eod.get_full_collid(coll)
+                    selected_ids = [
+                        self.eod.get_full_collid(selected)
+                        for selected in self.params['collections']
+                    ]
+                    if coll_id not in selected_ids:
+                        err = f"Filter collection '{coll}' is not selected."
+                        self.eod.print_msg(err, heading='error')
+                        self.logger.error(err)
+                        self.eod.exit_cli(1)
+                    filt_dict.setdefault(coll_id, []).append(filt_items)
+                else:
+                    for coll in self.params['collections']:
                         coll_id = self.eod.get_collid_by_name(coll)
-                        if coll_id in filt_dict.keys():
-                            coll_filters = filt_dict[coll_id]
-                        else:
-                            coll_filters = []
-                        coll_filters.append(f)
-                        filt_dict[coll_id] = coll_filters
+                        filt_dict.setdefault(coll_id, []).append(f)
 
         return filt_dict
 
@@ -1364,13 +1360,13 @@ class Prompter:
                         if isinstance(v_lst, str):
                             v = v_lst.strip()
                             if v != '':
-                                v = v.replace('"', '').replace("'", '')
+                                v = v.replace('"', '')
                                 filt_lst.append(f"{k}.{v}")
                         else:
                             for v in v_lst:
                                 if v is None or v == '':
                                     continue
-                                v = v.replace('"', '').replace("'", '')
+                                v = v.replace('"', '')
                                 filt_lst.append(f"{k}.{v}")
                     if len(filt_lst) == 0:
                         continue
@@ -1640,8 +1636,7 @@ class Prompter:
 
                 self.config_util.write()
 
-        eodms_domain = self.eod.eodms_domain
-        if eodms_domain and eodms_domain.find('staging'):
+        if self.eod.eodms_domain:
             print("\n**** RUNNING IN STAGING ENVIRONMENT ****\n")
 
         self.eod.create_session(username, password)
@@ -1653,7 +1648,8 @@ class Prompter:
                        'process': process,
                        'downloads': downloads,
                        'uuid': uuid,
-                       'collection': collection}
+                       'collection': collection,
+                       'env': self.params.get('env')}
 
         print()
         coll_dict = self.eod.get_collections(True)
@@ -2122,6 +2118,11 @@ eodmsrapi_recent = get_latest_version()
 @click.option('--password', '-p', default=None,
               help='The password of the EODMS account used for '
                    'authentication.')
+@click.option('--env', '-e', type=click.Choice(['prod', 'staging'],
+                                                case_sensitive=False),
+              default='prod',
+              help='EODMS environment (default: prod). Staging requires '
+                   'EODMS_STAGING_DOMAIN.')
 @click.option('--process', '-prc', '-r', default=None,
               help=print_choices())
 @click.option('--input_val', '-i', default=None,
@@ -2176,7 +2177,8 @@ eodmsrapi_recent = get_latest_version()
                    'Use with --uuid.')
 def cli(username, password, input_val, collections, process, filters, dates,
         maximum, priority, output, aws, overlap, orderitems, no_order,
-        downloads, st_request, silent, version, configure, uuid, collection):
+        downloads, st_request, silent, version, configure, uuid, collection,
+        env):
     """
     Search & Order EODMS products.
     """
@@ -2193,6 +2195,11 @@ def cli(username, password, input_val, collections, process, filters, dates,
     if '-v' in sys.argv or '--v' in sys.argv or '--version' in sys.argv:
         print(f"\n  {__title__}, version {__version__}\n")
         eod_util.EodmsProcess().exit_cli()
+
+    eodms_domain = os.getenv('EODMS_STAGING_DOMAIN') if env == 'staging' else None
+    if env == 'staging' and not eodms_domain:
+        raise click.UsageError(
+            "--env staging requires EODMS_STAGING_DOMAIN to be set.")
 
     conf_util = config_util.ConfigUtils(eod_util.EodmsProcess())
 
@@ -2220,8 +2227,6 @@ def cli(username, password, input_val, collections, process, filters, dates,
     log_level = config_params['log_level']
 
     logger = setup_logger('eodms', log_path, level=log_level, datefmt=log_datefmt)
-
-    eodms_domain = os.getenv('EODMS_STAGING_DOMAIN')
 
     print(eod_util.EodmsProcess(colourize=colourize).title_colour)
     print("##########################################################"
@@ -2285,7 +2290,8 @@ def cli(username, password, input_val, collections, process, filters, dates,
                   'silent': silent,
                   'version': version,
                   'uuid': uuid,
-                  'collection': collection}
+                  'collection': collection,
+                  'env': env}
 
         fn_col = eod_util.EodmsProcess(colourize=colourize).path_colour
         reset = eod_util.EodmsProcess(colourize=colourize).reset_colour
@@ -2330,19 +2336,19 @@ def cli(username, password, input_val, collections, process, filters, dates,
 
         logger.info(msg)
 
-        if 'eod' in vars() or 'eod' in globals():
+        if eod is not None:
             eod.exit_cli(1)
         else:
             eod_util.EodmsProcess().exit_cli(1)
     except Exception:
         trc_back = f"\n{traceback.format_exc()}"
         logger.error(traceback.format_exc())
-        if 'eod' in vars() or 'eod' in globals():
+        if eod is not None:
             eod.print_msg(trc_back, heading='error')
-            eod.exit_cli(0)
+            eod.exit_cli(1)
         else:
             eod_util.EodmsProcess().print_msg(trc_back, heading='error')
-            eod_util.EodmsProcess().exit_cli(0)
+            eod_util.EodmsProcess().exit_cli(1)
 
 if __name__ == '__main__':
     cli()

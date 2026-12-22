@@ -205,7 +205,9 @@ class EodmsUtils:
         :type  kwargs: dict
         """
 
-        self.eodms_domain = None
+        self.eodms_domain = kwargs.get('eodms_domain')
+        if self.eodms_domain is not None:
+            self.eodms_domain = str(self.eodms_domain)
         self.indent = 3
 
         self.operators = ['=', '<', '>', '<>', '<=', '>=', ' LIKE ',
@@ -279,9 +281,6 @@ class EodmsUtils:
         self.download_attempts = ''
         if kwargs.get('download_attempts') is not None:
             self.download_attempts = kwargs.get('download_attempts')
-
-        if kwargs.get('eodms_domain') is not None:
-            self.eodms_domain = str(kwargs.get('eodms_domain'))
 
         self.concurrent_downloads = '10'
         if kwargs.get('concurrent_downloads') is not None:
@@ -485,7 +484,7 @@ class EodmsUtils:
 
     def _parse_filters(self, filters, coll_id=None):
         """
-        Parses filters into a format for the EODMSRAPI
+        Converts legacy filter expressions to CQL2 text for STAC.
         
         :param filters: A list of filters from a user for a specific 
                 collection.
@@ -493,10 +492,8 @@ class EodmsUtils:
         :param coll_id: The Collection ID for the filters.
         :type  coll_id: str
                 
-        :return: A dictionary containing filters in a format for the 
-                EODMSRAPI (ex: {"Beam Mnemonic": {'=': ['16M11', '16M13']}, 
-                                "Incidence Angle": {'>': ['45.0']}).
-        :rtype: dict
+        :return: A CQL2 text expression.
+        :rtype: str
         """
 
         if coll_id is None:
@@ -505,50 +502,64 @@ class EodmsUtils:
         return self._parse_stac_filters(filters, coll_id)
 
     def _parse_stac_filters(self, filters, coll_id):
-        out_filters = {}
         av_fields = self.get_available_fields(coll_id, 'title')
         if av_fields is None:
-            return out_filters
+            raise ValueError(f"Could not retrieve queryables for '{coll_id}'.")
 
         stac_fields = av_fields.get('results', {})
         field_map = {k.lower(): k for k in stac_fields.keys()}
-
+        predicates = []
         for filt in filters:
-            if all(x not in filt for x in self.operators):
-                print(f"Filter '{filt}' entered incorrectly.")
-                continue
-
-            ops = [x for x in self.operators if x in filt]
-            filt_split = ''
-            op = ''
-            for cur_op in ops:
-                filt_split = filt.split(cur_op)
-                op = cur_op
-
-            key = filt_split[0].strip()
+            match = re.fullmatch(
+                r"\s*([A-Za-z_][A-Za-z0-9_:]*)\s*"
+                r"(<=|>=|<>|=|<|>|\bLIKE\b)\s*(.*?)\s*",
+                filt, flags=re.IGNORECASE)
+            if not match:
+                raise ValueError(f"Invalid or unsupported filter '{filt}'.")
+            key, op, val = match.groups()
+            op = op.upper()
             if key.lower() not in field_map:
-                err = f"Filter '{key}' is not available for Collection " \
-                      f"'{coll_id}'."
-                self.print_msg(err, heading='warning')
-                self.logger.warning(err)
-                continue
+                raise ValueError(
+                    f"Filter '{key}' is not available for collection '{coll_id}'.")
 
             fld_id = field_map[key.lower()]
-            val = filt_split[1].strip().replace('"', '').replace("'", '')
+            meta = stac_fields[fld_id]
+            meta = meta if isinstance(meta, dict) else {}
+            vals = [v.strip() for v in val.split('|')]
+            if not all(vals):
+                raise ValueError(f"No value specified for filter '{key}'.")
 
-            if val is None or val == '':
-                err = f"No value specified for Filter ID '{key}'."
-                self.print_msg(err, heading='warning')
-                self.logger.warning(err)
-                continue
-
-            vals = [v.strip() for v in val.split('|') if v.strip() != '']
-            if len(vals) == 0:
-                continue
-
-            out_filters[fld_id] = (op, vals)
-
-        return out_filters
+            choices = meta.get('enum', [])
+            field_type = meta.get('type')
+            value_predicates = []
+            for value in vals:
+                if len(value) >= 2 and value[0] == value[-1] and \
+                        value[0] in ("'", '"'):
+                    quote = value[0]
+                    value = value[1:-1].replace(quote * 2, quote)
+                if not value:
+                    raise ValueError(f"No value specified for filter '{key}'.")
+                if isinstance(choices, list):
+                    for choice in choices:
+                        if isinstance(choice, str) and \
+                                choice.casefold() == value.casefold():
+                            value = choice
+                            break
+                if field_type in ('integer', 'number'):
+                    if not re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)', value):
+                        raise ValueError(f"Invalid numeric value for filter '{key}': {value}")
+                    literal = value
+                elif field_type == 'boolean':
+                    if value.lower() not in ('true', 'false'):
+                        raise ValueError(f"Invalid boolean value for filter '{key}': {value}")
+                    literal = value.lower()
+                else:
+                    literal = "'" + value.replace("'", "''") + "'"
+                value_predicates.append(f"{fld_id} {op} {literal}")
+            predicates.append(
+                value_predicates[0] if len(value_predicates) == 1
+                else f"({' OR '.join(value_predicates)})")
+        return ' AND '.join(predicates)
 
     def _parse_rapi_filters(self, filters, coll_id):
         out_filters = {}
@@ -1197,8 +1208,9 @@ class EodmsUtils:
         datetime_str = _parse_dates_to_stac(dates)
         limit = int(max_results) if max_results else self.max_results
 
-        cql2_filter = filters.strip() if isinstance(filters, str) \
-            and filters.strip() else None
+        if filters is not None and not isinstance(filters, str):
+            raise TypeError("STAC filters must be CQL2 text.")
+        cql2_filter = filters.strip() if filters else None
 
         search_kwargs = {}
         if cql2_filter:
@@ -1901,12 +1913,10 @@ class EodmsUtils:
                         filt_parse = coll_filts
                     else:
                         filt_parse = self._parse_filters(coll_filts)
-                        if isinstance(filt_parse, str):
-                            filt_parse = {}
                 else:
-                    filt_parse = {}
+                    filt_parse = None
             else:
-                filt_parse = {}
+                filt_parse = None
 
             # Create search method arguments dictionary:
             self.rapi_search_args = {
@@ -2356,9 +2366,9 @@ class EodmsProcess(EodmsUtils):
                 self.print_msg(msg, heading="error")
                 self.logger.error(msg)
                 self.exit_cli(1)
-            collection = collections[0]
+            collection = self.get_full_collid(collections[0])
             # Prepare args for search_multiple_geometries
-            search_api = Search_API()
+            search_api = self._get_search_api()
             # Dates: convert to ISO 8601 if needed
             datetime_range = None
             if dates:
@@ -2368,6 +2378,8 @@ class EodmsProcess(EodmsUtils):
             filter_text = None
             if filters and collection in filters:
                 filter_text = filters[collection]
+                if not isinstance(filter_text, str):
+                    filter_text = self._parse_filters(filter_text, collection)
             # Call search_multiple_geometries
             results = search_api.search_multiple_geometries(
                 s_intersect_list=aoi_list,

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026.12.22
+
+- Add local `search --trim` filtering for search results and existing GeoJSON.
+- Fix prompt search filters being omitted from STAC queries.
+- Add `--env` to the prompt and default CLI and prompt commands to production.
+- Display catalog listings regardless of the configured logging level.
+
 ## 2026.10.27
 
 - Support single Order Keys and Record IDs for SAR Toolbox input, using a collection prefix, `--collection`, or interactive collection selection.

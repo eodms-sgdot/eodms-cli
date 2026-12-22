@@ -8,7 +8,7 @@ import logging
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
 from urllib.error import HTTPError
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from click import ClickException
 from click.testing import CliRunner
@@ -86,8 +86,10 @@ class TestEodmsCli(unittest.TestCase):
             [
                 "--collection",
                 "--input",
+                "--chunk-size",
                 "--list",
                 "--queryables",
+                "--trim",
                 "--output",
                 "--window-days",
             ],
@@ -137,6 +139,148 @@ class TestEodmsCli(unittest.TestCase):
             "\rSearching 1/2 [" + "▒" * 20 + "-" * 20 + "] 50%",
             output.getvalue(),
         )
+
+    def test_trim_geojson_offline_preserves_features_and_metadata(self):
+        source = {
+            "type": "FeatureCollection", "name": "example",
+            "features": [
+                {"type": "Feature", "id": "keep", "properties": {
+                    "created": "2026-11-02T00:00:00+02:00", "sat:relative_orbit": 10,
+                    "title": "O'Brien",
+                }, "geometry": None, "assets": {"data": {"href": "example"}}},
+                {"type": "Feature", "id": "old", "properties": {
+                    "created": "2026-11-01T00:00:00", "sat:relative_orbit": 20,
+                }, "geometry": None},
+                {"type": "Feature", "id": "missing", "properties": {}, "geometry": None},
+            ],
+        }
+        with self.runner.isolated_filesystem():
+            with open("input.geojson", "w", encoding="utf-8") as stream:
+                json.dump(source, stream)
+            with patch("eodms_cli.resolve_credentials") as credentials, \
+                 patch("eodms_cli.make_search") as search:
+                result = self.runner.invoke(cli, [
+                    "search", "--input", "input.geojson", "--output", "out.geojson",
+                    "--trim", "created > 2026-11-01 AND (sat:relative_orbit >= 10 OR title = 'O''Brien')",
+                ])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("Trimmed 3 feature(s) to 1", result.output)
+            with open("out.geojson", encoding="utf-8") as stream:
+                output = json.load(stream)
+            self.assertEqual(output["features"], [source["features"][0]])
+            self.assertEqual(output["name"], "example")
+            credentials.assert_not_called()
+            search.assert_not_called()
+
+    def test_trim_expression_dates_types_and_precedence(self):
+        from scripts.trim import matches_trim, parse_trim
+
+        feature = {"id": "one", "properties": {
+            "created": "2026-11-01T01:00:00+01:00", "score": 5,
+            "active": True, "title": "example",
+        }}
+        cases = [
+            ("created = TIMESTAMP('2026-11-01T00:00:00Z')", True),
+            ("created > DATE('2026-11-01')", False),
+            ("score <> 5 OR score <= 5 AND active = true", True),
+            ("(score <> 5 OR score < 5) AND active = true", False),
+            ("missing <> 'value'", False),
+            ("id = 'one' AND title = 'example'", True),
+        ]
+        for expression, expected in cases:
+            with self.subTest(expression=expression):
+                self.assertEqual(matches_trim(feature, parse_trim(expression)), expected)
+
+    def test_trim_rejects_invalid_expressions_and_file_overwrites(self):
+        with self.runner.isolated_filesystem():
+            data = {"type": "FeatureCollection", "features": []}
+            with open("input.geojson", "w", encoding="utf-8") as stream:
+                json.dump(data, stream)
+            for expression in ["created LIKE '2026%'", "created > ", "created > 2026-99-01",
+                               "created > 2026-11-01 AND"]:
+                with self.subTest(expression=expression):
+                    result = self.runner.invoke(cli, [
+                        "search", "--input", "input.geojson", "--output", "out.geojson",
+                        "--trim", expression,
+                    ])
+                    self.assertNotEqual(result.exit_code, 0)
+                    self.assertIn("--trim", result.output)
+                    self.assertFalse(os.path.exists("out.geojson"))
+            result = self.runner.invoke(cli, [
+                "search", "--input", "input.geojson", "--output", "input.geojson",
+                "--trim", "created > 2026-11-01",
+            ])
+            self.assertNotEqual(result.exit_code, 0)
+            with open("input.geojson", encoding="utf-8") as stream:
+                self.assertEqual(json.load(stream), data)
+
+    def test_trim_reports_incompatible_attributes_and_rejects_tabular_input(self):
+        with self.runner.isolated_filesystem():
+            with open("input.geojson", "w", encoding="utf-8") as stream:
+                json.dump({"type": "FeatureCollection", "features": [
+                    {"type": "Feature", "properties": {"score": "unknown"}, "geometry": None}
+                ]}, stream)
+            result = self.runner.invoke(cli, [
+                "search", "--input", "input.geojson", "--output", "out.geojson",
+                "--trim", "score > 5",
+            ])
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertIn("must be a number", result.output)
+            self.assertFalse(os.path.exists("out.geojson"))
+            with open("input.csv", "w", encoding="utf-8") as stream:
+                stream.write("order_key\nvalue\n")
+            result = self.runner.invoke(cli, [
+                "search", "--input", "input.csv", "--output", "out.geojson",
+                "--trim", "score > 5",
+            ])
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertIn("requires a GeoJSON FeatureCollection", result.output)
+
+    def test_search_trim_applies_after_limit_and_saves_empty_output(self):
+        class FakeSearch:
+            def __init__(self):
+                self.client = self
+                self.calls = []
+
+            def compose_filter(self, filter_text, geometry_wkt):
+                return filter_text
+
+            def search(self, **kwargs):
+                self.calls.append(kwargs)
+                return self
+
+            def items_as_dicts(self):
+                return iter([
+                    {"type": "Feature", "id": "first",
+                     "properties": {"created": "2026-10-01"}, "geometry": None},
+                    {"type": "Feature", "id": "second",
+                     "properties": {"created": "2026-12-01"}, "geometry": None},
+                ])
+
+        fake = FakeSearch()
+        with self.runner.isolated_filesystem(), patch("eodms_cli.make_search", return_value=fake):
+            result = self.runner.invoke(cli, [
+                "search", "--anonymous", "--collection", "rcm-ard",
+                "--datetime", "2026-11-01/2026-11-01", "--limit", "1",
+                "--filter", "order_key = 'KEY'", "--trim", "created > 2026-11-01",
+                "--output", "out.geojson",
+            ])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("Trimmed 1 item(s) to 0", result.output)
+            with open("out.geojson", encoding="utf-8") as stream:
+                self.assertEqual(json.load(stream)["features"], [])
+            result = self.runner.invoke(cli, [
+                "search", "--anonymous", "--collection", "rcm-ard",
+                "--datetime", "2026-11-01/2026-11-01", "--limit", "2",
+                "--trim", "created > 2026-11-01", "--output", "out.geojson",
+            ])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("Trimmed 2 item(s) to 1", result.output)
+            with open("out.geojson", encoding="utf-8") as stream:
+                self.assertEqual([item["id"] for item in json.load(stream)["features"]],
+                                 ["second"])
+        self.assertEqual(fake.calls[0]["max_items"], 1)
+        self.assertEqual(fake.calls[0]["filter"], "order_key = 'KEY'")
 
     def test_search_without_limit_queries_each_day_with_api_cap_and_deduplicates(self):
         class FakeSearchApi:
@@ -728,6 +872,39 @@ class TestEodmsCli(unittest.TestCase):
         request.assert_called_once_with("https://napl.example", "order-options")
         domain_config.assert_called_once_with("prod")
 
+    def test_napl_environment_requires_explicit_staging(self):
+        for args, expected in [([], "prod"), (["--env", "staging"], "staging")]:
+            with self.subTest(args=args), \
+                 patch.dict(os.environ, {"EODMS_STAGING_DOMAIN": "https://stage.example"}), \
+                 patch("eodms_cli.eodms_config.get_domain_config",
+                       return_value={"domain": "https://napl.example"}) as domain_config, \
+                 patch("eodms_cli._napl_api_request", return_value={}):
+                result = self.runner.invoke(cli, ["napl", "options", *args])
+                self.assertEqual(result.exit_code, 0, result.output)
+                domain_config.assert_called_once_with(expected)
+
+    def test_search_environment_requires_explicit_staging(self):
+        for args, expected in [([], "prod"), (["--env", "staging"], "staging")]:
+            with self.subTest(args=args), \
+                 patch.dict(os.environ, {"EODMS_STAGING_DOMAIN": "https://stage.example"}), \
+                 patch("eodms_cli.resolve_credentials", return_value=(None, None)), \
+                 patch("eodms_cli.make_aaa", return_value=None), \
+                 patch("eodms_cli.make_search") as make_search:
+                result = self.runner.invoke(cli, ["search", "--list", *args])
+                self.assertEqual(result.exit_code, 0, result.output)
+                make_search.assert_called_once_with(None, expected)
+
+    def test_legacy_rapi_uses_only_selected_environment(self):
+        from eodms_cli import make_rapi
+
+        with patch.dict(os.environ, {"EODMS_STAGING_DOMAIN": "https://stage.example/"}), \
+             patch("eodms_cli.EODMSRAPI") as rapi:
+            make_rapi("user", "password", "prod")
+            rapi.return_value.set_root_url.assert_not_called()
+            make_rapi("user", "password", "staging")
+            rapi.return_value.set_root_url.assert_called_once_with(
+                "https://stage.example/wes/rapi")
+
     def test_napl_api_request_appends_relative_route_to_domain(self):
         class FakeResponse:
             status = 200
@@ -789,8 +966,8 @@ class TestEodmsCli(unittest.TestCase):
 
         self.assertEqual(result.exit_code, 0, msg=result.output)
         self.assertIn("Idempotency-Key: request-1", result.output)
-        make_aaa.assert_called_once_with("user", "password", "staging")
-        domain_config.assert_called_once_with("staging")
+        make_aaa.assert_called_once_with("user", "password", "prod")
+        domain_config.assert_called_once_with("prod")
         request.assert_called_once_with(
             "https://napl.example",
             "orders",
@@ -943,6 +1120,7 @@ class TestEodmsCli(unittest.TestCase):
         class FakeSearchApi:
             def __init__(self):
                 self.client = self
+                self.logger = Mock()
                 self.queryables_collections = []
                 self.collections_listed = False
 
@@ -969,6 +1147,40 @@ class TestEodmsCli(unittest.TestCase):
         self.assertEqual(fake_search.requested_collection, "RCMImageProducts")
         self.assertEqual(fake_search.queryables_collections, [collection])
         self.assertFalse(fake_search.collections_listed)
+
+    def test_catalog_output_is_visible_at_warning_log_level(self):
+        from eodms.search import Search_API
+
+        collection = Mock()
+        collection.id = "RCMImageProducts"
+        collection.get_queryables.return_value = {
+            "properties": {"beam_mnemonic": {"type": "string"}}
+        }
+        search_api = Search_API.__new__(Search_API)
+        search_api.client = Mock()
+        search_api.client.get_collections.return_value = [collection]
+        search_api.client.get_collection.return_value = collection
+        logger = logging.Logger("catalog-test", logging.WARNING)
+        search_api.logger = logger
+        cases = [
+            (["search", "--list", "--anonymous"],
+             "Available collections and queryables:"),
+            (["search", "--list", "--collection", "RCMImageProducts", "--anonymous"],
+             "Collection 'RCMImageProducts' queryables:"),
+            (["search", "--queryables", "--collection", "RCMImageProducts", "--anonymous"],
+             "Collection 'RCMImageProducts' queryables:"),
+        ]
+        with patch("eodms_cli._initialize_cli_logging"), \
+             patch("eodms_cli.make_search", return_value=search_api), \
+             patch("eodms_cli.resolve_credentials") as credentials:
+            for args, expected in cases:
+                with self.subTest(args=args):
+                    result = self.runner.invoke(cli, args)
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertIn(expected, result.output)
+                    self.assertIn("beam_mnemonic", result.output)
+                    self.assertIs(search_api.logger, logger)
+            credentials.assert_not_called()
 
     def test_search_input_tsv_appends_search_fields(self):
         class FakeSearchApi:
@@ -1042,6 +1254,45 @@ class TestEodmsCli(unittest.TestCase):
             self.assertEqual(2, len(fake_search.calls))
             self.assertIn("MATCH_ONE", fake_search.calls[0]["filter"])
             self.assertIn("MISS_ONE", fake_search.calls[0]["filter"])
+
+    def test_search_input_chunk_size_controls_rows_per_batch(self):
+        fields = ["order_key"]
+        rows = [{"order_key": "ONE"}, {"order_key": "TWO"}, {"order_key": "THREE"}]
+        with self.runner.isolated_filesystem():
+            with open("input.csv", "w", encoding="utf-8", newline="") as in_f:
+                writer = csv.DictWriter(in_f, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+
+            with patch("eodms_cli.resolve_credentials", return_value=(None, None)), \
+                 patch("eodms_cli.make_aaa", return_value=None), \
+                 patch("eodms_cli.make_search", return_value=object()), \
+                 patch("eodms_cli._search_items_by_order_keys", return_value={
+                     order_key: [{"id": order_key, "properties": {"order_key": order_key}}]
+                     for order_key in ("ONE", "TWO", "THREE")
+                 }) as search:
+                result = self.runner.invoke(cli, [
+                    "search", "--anonymous", "--input", "input.csv",
+                    "--chunk-size", "2", "--collection", "NAPL", "--output", "output.csv",
+                ])
+
+            self.assertEqual(result.exit_code, 0, msg=result.output)
+            self.assertEqual(search.call_args_list[0].args[2], ["ONE", "TWO"])
+            self.assertEqual(search.call_args_list[1].args[2], ["THREE"])
+            self.assertIn("Processed rows 1 to 2 of 3", result.output)
+            self.assertIn("Processed rows 3 to 3 of 3", result.output)
+
+    def test_search_input_chunk_size_must_be_positive(self):
+        with self.runner.isolated_filesystem():
+            with open("input.csv", "w", encoding="utf-8", newline="") as in_f:
+                in_f.write("order_key\nONE\n")
+            result = self.runner.invoke(cli, [
+                "search", "--anonymous", "--input", "input.csv",
+                "--chunk-size", "0", "--collection", "NAPL", "--output", "output.csv",
+            ])
+
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Invalid value for '--chunk-size'", result.output)
 
     def test_search_input_writes_list_spatial_resolutions_from_result(self):
         class FakeSearchApi:
@@ -1195,6 +1446,122 @@ class TestEodmsCli(unittest.TestCase):
                 "Input column 'bad field' is not a valid CQL2 queryable name.",
                 result.output,
             )
+
+    def test_search_input_requires_order_key_in_returned_items(self):
+        with self.runner.isolated_filesystem():
+            with open("input.csv", "w", encoding="utf-8", newline="") as in_f:
+                writer = csv.DictWriter(in_f, fieldnames=["photo_number"])
+                writer.writeheader()
+                writer.writerows([{"photo_number": "1"}, {"photo_number": "2"}, {"photo_number": "3"}])
+
+            def search(api, collection, row_filter, limit):
+                no_key = {"id": "no-key", "properties": {"order_key": None, "spatial_resolution": [800]}}
+                if "photo_number = '1'" in row_filter:
+                    return [no_key]
+                if "photo_number = '2'" in row_filter:
+                    return [{"id": "blank-key", "properties": {"order_key": "  "}}]
+                return [no_key, {
+                    "id": "valid", "geometry": {"type": "Point", "coordinates": [1, 2]},
+                    "properties": {"order_key": "A1_003", "spatial_resolution": [2032]},
+                }]
+
+            with patch("eodms_cli.make_search", return_value=object()), \
+                 patch("eodms_cli._search_items_by_filter", side_effect=search):
+                result = self.runner.invoke(cli, [
+                    "search", "--anonymous", "--input", "input.csv",
+                    "--collection", "NAPL", "--output", "output.csv",
+                ])
+            self.assertEqual(result.exit_code, 0, msg=result.output)
+            self.assertIn("matched 1 input row(s)", result.output)
+            with open("output.csv", "r", encoding="utf-8", newline="") as out_f:
+                rows = list(csv.DictReader(out_f))
+            self.assertEqual([row["uuids"] for row in rows], ["", "", "valid"])
+            self.assertEqual([row["spatial_resolution"] for row in rows], ["", "", "2032"])
+            self.assertEqual(json.loads(rows[2]["geometry"]), {"type": "Point", "coordinates": [1, 2]})
+
+    def test_search_retry_unmatched_preserves_rows_and_reports_new_matches(self):
+        fields = ["roll_number", "photo_number", "uuids", "geometry", "spatial_resolution", "timestamp"]
+        rows = [
+            dict(zip(fields, ["A1", "1", "old-id", "old-geometry", "800", "old-time"])),
+            dict(zip(fields, ["A1", "2", "", "", "", ""])),
+            dict(zip(fields, ["A1", "3", "", "", "", ""])),
+        ]
+        with self.runner.isolated_filesystem():
+            with open("input.csv", "w", encoding="utf-8", newline="") as in_f:
+                writer = csv.DictWriter(in_f, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+
+            def search(api, collection, row_filter, limit):
+                if "photo_number = '2'" in row_filter:
+                    return [{"id": "new-id", "properties": {"order_key": "A1_002", "datetime": "new-time"}}]
+                return [{"id": "no-key", "properties": {"order_key": None}}]
+
+            with patch("eodms_cli.make_search", return_value=object()), \
+                 patch("eodms_cli._search_items_by_filter", side_effect=search) as search_mock:
+                result = self.runner.invoke(cli, [
+                    "search", "--anonymous", "--input", "input.csv", "--retry-unmatched",
+                    "--collection", "NAPL", "--output", "output.csv",
+                ])
+
+            self.assertEqual(result.exit_code, 0, msg=result.output)
+            self.assertEqual(search_mock.call_count, 2)
+            self.assertIn("Newly matched input row 3:", result.output)
+            self.assertIn("1 newly matched; 1 still without UUIDs", result.output)
+            with open("output.csv", "r", encoding="utf-8", newline="") as out_f:
+                output_rows = list(csv.DictReader(out_f))
+            self.assertEqual(output_rows[0], rows[0])
+            self.assertEqual([row["photo_number"] for row in output_rows], ["1", "2", "3"])
+            self.assertEqual(output_rows[1]["uuids"], "new-id")
+            self.assertEqual(output_rows[2], rows[2])
+
+    def test_search_retry_unmatched_order_keys_preserves_order_on_second_pass(self):
+        fields = ["order_keys", "uuids", "geometry", "spatial_resolution", "timestamp"]
+        rows = [
+            dict(zip(fields, ["MISS", "", "", "", ""])),
+            dict(zip(fields, ["OLD", "old-id", "old-geometry", "800", "old-time"])),
+            dict(zip(fields, ["NEW", "", "", "", ""])),
+            dict(zip(fields, ["", "", "", "", ""])),
+        ]
+        with self.runner.isolated_filesystem():
+            with open("input.tsv", "w", encoding="utf-8", newline="") as in_f:
+                writer = csv.DictWriter(in_f, fieldnames=fields, delimiter="\t")
+                writer.writeheader()
+                writer.writerows(rows)
+            with patch("eodms_cli.make_search", return_value=object()), \
+                 patch("eodms_cli._search_items_by_order_keys", side_effect=[
+                     {}, {"NEW": [{"id": "new-id"}]}
+                 ]) as search_mock:
+                result = self.runner.invoke(cli, [
+                    "search", "--anonymous", "--input", "input.tsv", "--retry-unmatched",
+                    "--collection", "NAPL", "--output", "output.tsv",
+                ])
+            self.assertEqual(result.exit_code, 0, msg=result.output)
+            self.assertEqual(search_mock.call_args_list[0].args[2], ["MISS", "NEW"])
+            self.assertIn("Newly matched input row 4:", result.output)
+            self.assertIn("1 newly matched; 2 still without UUIDs", result.output)
+            with open("output.tsv", "r", encoding="utf-8", newline="") as out_f:
+                output_rows = list(csv.DictReader(out_f, delimiter="\t"))
+            self.assertEqual([row["order_keys"] for row in output_rows], ["MISS", "OLD", "NEW", ""])
+            self.assertEqual(output_rows[1], rows[1])
+            self.assertEqual(output_rows[2]["uuids"], "new-id")
+
+    def test_search_retry_unmatched_requires_previous_result_and_tabular_output(self):
+        with self.runner.isolated_filesystem():
+            with open("input.csv", "w", encoding="utf-8", newline="") as in_f:
+                in_f.write("order_key\nABC\n")
+            result = self.runner.invoke(cli, [
+                "search", "--anonymous", "--input", "input.csv", "--retry-unmatched",
+                "--collection", "NAPL", "--output", "output.csv",
+            ])
+            self.assertIn("requires an input with a uuids column", result.output)
+            with open("input.csv", "w", encoding="utf-8", newline="") as in_f:
+                in_f.write("order_key,uuids\nABC,\n")
+            result = self.runner.invoke(cli, [
+                "search", "--anonymous", "--input", "input.csv", "--retry-unmatched",
+                "--collection", "NAPL", "--output", "output.geojson",
+            ])
+            self.assertIn("requires CSV or TSV output", result.output)
 
     def test_uuid2record_clears_accumulated_rapi_results(self):
         class FakeSearchApi:

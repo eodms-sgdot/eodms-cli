@@ -44,7 +44,7 @@ import fiona
 from shapely.geometry import mapping, shape
 
 from eodms import Processes_API, aaa, config as eodms_config, dds, search
-from scripts import config_util
+from scripts import config_util, trim
 from scripts.date_util import (
     _build_rapi_dates_from_stac_item,
     _format_rapi_datetime,
@@ -148,6 +148,17 @@ class OrderedHelpGroup(click.Group):
 
 class ServiceError(click.ClickException):
     exit_code = 2
+
+
+class _CatalogOutputLogger:
+    def __init__(self, logger):
+        self.logger = logger
+
+    def info(self, message, *args, **kwargs):
+        click.echo(message % args if args else message)
+
+    def __getattr__(self, name):
+        return getattr(self.logger, name)
 
 
 def handle_service_errors(func):
@@ -1031,6 +1042,14 @@ def make_processes(aaa_api, environment: str):
         return Processes_API(aaa_api=aaa_api, environment=environment)
     except TypeError:
         return Processes_API(aaa_api, environment)
+
+
+def make_rapi(username: str, password: str, environment: str):
+    rapi_api = EODMSRAPI(username, password)
+    if environment == "staging":
+        domain = eodms_config.get_domain_config("staging")["domain"].rstrip("/")
+        rapi_api.set_root_url(f"{domain}/wes/rapi")
+    return rapi_api
 
 
 def _napl_api_request(service_domain: str, path: str, method: str = "GET",
@@ -3374,9 +3393,9 @@ def user_create_cmd(
 
 
 @napl_cmd.command("options")
-@click.option("--env", "aaa_environment", default="staging",
+@click.option("--env", "aaa_environment", default="prod",
               type=click.Choice(["prod", "staging"], case_sensitive=False),
-              help="EODMS environment used for the service domain (default: staging).")
+              help="EODMS environment used for the service domain (default: prod).")
 def napl_options_cmd(aaa_environment: str):
     """List the option values accepted when submitting a NAPL order."""
     service_domain = eodms_config.get_domain_config(aaa_environment.lower())["domain"]
@@ -3403,9 +3422,9 @@ def napl_options_cmd(aaa_environment: str):
               help="Client key for safely retrying the same order request.")
 @click.option("--username", "username", "-u", required=False, help="EODMS username.")
 @click.option("--password", "password", "-p", required=False, help="EODMS password.")
-@click.option("--env", "aaa_environment", default="staging",
+@click.option("--env", "aaa_environment", default="prod",
               type=click.Choice(["prod", "staging"], case_sensitive=False),
-              help="EODMS environment used for AAA and the service domain (default: staging).")
+              help="EODMS environment used for AAA and the service domain (default: prod).")
 @click.option("--yes", is_flag=True, help="Submit without interactive confirmation.")
 @handle_service_errors
 def napl_order_cmd(
@@ -3547,15 +3566,22 @@ def napl_order_cmd(
               help="Maximum total number of items to fetch (default: all results, queried in date windows).")
 @click.option("--filter", "-f", "filter_text", required=False, default=None,
               help="CQL2 text filter expression.")
+@click.option("--trim", "trim_text", default=None,
+              help="Locally filter results using CQL2-style comparisons.")
 @click.option("--s-intersect", "s_intersect", required=False, default=None,
               help="WKT geometry used with S_INTERSECTS.")
 @click.option("--aoi", required=False, default=None, type=click.Path(exists=True),
               help="Path to geospatial AOI file with 1-5 polygons.")
 @click.option("--input", "input_file", required=False, default=None, type=click.Path(exists=True),
-              help="Input CSV/TSV with exact queryable-name headers; requires --collection and --output.")
+              help="Input CSV/TSV for search, or GeoJSON to filter locally with --trim.")
+@click.option("--chunk-size", type=click.IntRange(min=1), default=None, metavar="ROWS",
+              help="Input rows to process at a time (default: Search.input_chunk_size).")
+@click.option("--retry-unmatched", is_flag=True,
+              help="Retry only rows without UUIDs in a previous CSV/TSV search result.")
 @click.option("--output", "-o", required=False, default=None,
               help="Output file path (GeoJSON or TSV).")
 @click.option("--env", "-e", required=False, default="prod",
+              type=click.Choice(["prod", "staging"], case_sensitive=False),
               help='Environment (default: "prod").')
 @click.option("--anonymous", is_flag=True,
               help="Search anonymously (skip EODMS authentication/authorization).")
@@ -3575,14 +3601,63 @@ def search_cmd(
     bbox: Optional[str],
     limit: Optional[int],
     filter_text: Optional[str],
+    trim_text: Optional[str],
     s_intersect: Optional[str],
     aoi: Optional[str],
     input_file: Optional[str],
+    chunk_size: Optional[int],
+    retry_unmatched: bool,
     output: Optional[str],
     env: str,
     anonymous: bool,
 ):
     """STAC geotemporal/queryables and GeoJSON/TSV output."""
+
+    if retry_unmatched and not input_file:
+        raise click.ClickException("--retry-unmatched requires --input.")
+    if chunk_size is not None and not input_file:
+        raise click.ClickException("--chunk-size requires --input.")
+
+    trim_expression = None
+    if trim_text is not None:
+        try:
+            trim_expression = trim.parse_trim(trim_text)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="--trim") from exc
+        if list_collections or show_queryables or uuid2record or orderkey2uuid:
+            raise click.UsageError("--trim cannot be used with listing or ID lookup options.")
+
+    geojson_input = bool(input_file and os.path.splitext(input_file)[1].lower() in (".geojson", ".json"))
+    if geojson_input and trim_expression is not None:
+        if not output:
+            raise click.UsageError("--output is required when trimming a GeoJSON file.")
+        if os.path.splitext(output)[1].lower() not in (".geojson", ".json"):
+            raise click.UsageError("GeoJSON trimming requires a .geojson or .json output file.")
+        if os.path.abspath(input_file) == os.path.abspath(output) or (
+                os.path.exists(output) and os.path.samefile(input_file, output)):
+            raise click.UsageError("Trim output must be different from the input file.")
+        if collection or datetime_range or bbox or limit is not None or filter_text or \
+                s_intersect or aoi or chunk_size is not None or retry_unmatched:
+            raise click.UsageError("Search and tabular options cannot be combined with local GeoJSON trimming.")
+        try:
+            with open(input_file, encoding="utf-8") as source:
+                data = json.load(source)
+            if not isinstance(data, dict) or data.get("type") != "FeatureCollection" or \
+                    not isinstance(data.get("features"), list):
+                raise ValueError("Input must be a GeoJSON FeatureCollection.")
+            features = data["features"]
+            if not all(isinstance(item, dict) and item.get("type") == "Feature" for item in features):
+                raise ValueError("Every input item must be a GeoJSON Feature.")
+            data["features"] = [item for item in features if trim.matches_trim(item, trim_expression)]
+            with open(output, "w", encoding="utf-8") as destination:
+                json.dump(data, destination, indent=2)
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(f"Cannot trim GeoJSON: {exc}") from exc
+        click.echo(f"Trimmed {len(features)} feature(s) to {len(data['features'])}; "
+                   f"saved to {os.path.abspath(output)}")
+        return
+    if input_file and trim_expression is not None:
+        raise click.UsageError("--trim with --input requires a GeoJSON FeatureCollection.")
 
     if anonymous:
         username, password = None, None
@@ -3595,16 +3670,22 @@ def search_cmd(
 
     if list_collections or show_queryables:
         search_api = make_search(aaa_api, env)
-        if collection:
-            coll = search_api.client.get_collection(collection)
-            if coll is None:
-                raise click.ClickException(f"Collection not found: {collection}")
+        original_logger = search_api.logger
+        search_api.logger = _CatalogOutputLogger(original_logger)
+        try:
+            if collection:
+                coll = search_api.client.get_collection(collection)
+                if coll is None:
+                    raise click.ClickException(f"Collection not found: {collection}")
 
-            search_api.print_queryables(coll)
-        elif show_queryables:
-            raise click.ClickException("--collection is required with --queryables.")
-        else:
-            search_api.print_collections()
+                search_api.print_queryables(coll)
+            elif show_queryables:
+                raise click.ClickException("--collection is required with --queryables.")
+            else:
+                click.echo("Fetching collections and queryables...")
+                search_api.print_collections()
+        finally:
+            search_api.logger = original_logger
         return
 
     if uuid2record and orderkey2uuid:
@@ -3619,7 +3700,7 @@ def search_cmd(
             raise click.ClickException("--username and --password are required with --uuid2record.")
 
         search_api = make_search(aaa_api, env)
-        rapi_api = EODMSRAPI(username, password)
+        rapi_api = make_rapi(username, password, env)
         uuid_values = [u.strip() for u in uuid.split(",") if u.strip()]
         if not uuid_values:
             raise click.ClickException("At least one UUID must be provided.")
@@ -3706,6 +3787,11 @@ def search_cmd(
             raise click.ClickException("--output is required with --input.")
 
         input_fields, input_rows = _read_tabular_rows(input_file)
+        if retry_unmatched:
+            if "uuids" not in input_fields:
+                raise click.ClickException("--retry-unmatched requires an input with a uuids column.")
+            if os.path.splitext(str(output))[1].lower() in (".geojson", ".json"):
+                raise click.ClickException("--retry-unmatched requires CSV or TSV output to retain unmatched rows.")
         order_key_column = _get_tsv_order_key_column(input_fields)
         enrichment_field_names = {
             "uuids", "geometry", "spatial_resolution", "timestamp",
@@ -3731,51 +3817,64 @@ def search_cmd(
             if field_name not in output_fields:
                 output_fields.append(field_name)
 
-        chunk_size = _load_search_input_chunk_size()
+        chunk_size = (
+            chunk_size if chunk_size is not None else _load_search_input_chunk_size()
+        )
         matched_count = 0
         total_rows = len(input_rows)
 
-        # Initialize enrichment fields
+        # Preserve existing results when retrying a previous run.
         for row in input_rows:
-            row["uuids"] = ""
-            row["geometry"] = ""
-            row["spatial_resolution"] = ""
-            row["timestamp"] = ""
+            if not retry_unmatched:
+                for field_name in enrichment_field_names:
+                    row[field_name] = ""
+
+        retry_indices = [
+            index for index, row in enumerate(input_rows)
+            if not str(row.get("uuids") or "").strip()
+        ] if retry_unmatched else list(range(total_rows))
+        if retry_unmatched:
+            click.echo(f"Retrying {len(retry_indices)} unmatched input row(s); preserving existing matches.")
 
         # Process rows in chunks; all hits for a search input are consolidated into one row.
-        output_rows: List[Dict[str, Any]] = []
+        output_rows: List[Dict[str, Any]] = list(input_rows)
         if queryable_mapping:
             queryable_fields = [
                 field_name for field_name in queryable_fields
                 if str(field_name).strip().lower() not in enrichment_field_names
             ]
-            for chunk_idx in range(0, total_rows, chunk_size):
-                chunk_end = min(chunk_idx + chunk_size, total_rows)
-                for row in input_rows[chunk_idx:chunk_end]:
+            for chunk_idx in range(0, len(retry_indices), chunk_size):
+                chunk_end = min(chunk_idx + chunk_size, len(retry_indices))
+                for row_index in retry_indices[chunk_idx:chunk_end]:
+                    row = input_rows[row_index]
                     row_filter = _build_input_queryable_filter(row, queryable_fields)
                     if not row_filter:
-                        output_rows.append(row)
                         continue
                     if filter_text:
                         row_filter = f"({row_filter}) AND ({filter_text})"
                     matched_items_list = _search_items_by_filter(
                         search_api, collection, row_filter, limit=1000
                     )
+                    matched_items_list = [
+                        item for item in matched_items_list
+                        if str(_extract_order_key(item) or "").strip()
+                    ]
                     if matched_items_list:
-                        output_rows.append(_build_enriched_row(row, matched_items_list))
+                        output_rows[row_index] = _build_enriched_row(row, matched_items_list)
                         matched_count += 1
-                    else:
-                        output_rows.append(row)
-                click.echo(f"Processed rows {chunk_idx + 1} to {chunk_end} of {total_rows}...")
+                        if retry_unmatched and output_rows[row_index]["uuids"]:
+                            click.echo(f"  Newly matched input row {row_index + 2}: {row_filter}; uuids={output_rows[row_index]['uuids']}")
+                click.echo(f"Processed rows {chunk_idx + 1} to {chunk_end} of {len(retry_indices)}...")
         else:
             if not order_key_column:
                 raise click.ClickException(
                     "Input file must contain an order_key/order_keys column."
                 )
 
-            for chunk_idx in range(0, total_rows, chunk_size):
-                chunk_end = min(chunk_idx + chunk_size, total_rows)
-                chunk_rows = input_rows[chunk_idx:chunk_end]
+            for chunk_idx in range(0, len(retry_indices), chunk_size):
+                chunk_end = min(chunk_idx + chunk_size, len(retry_indices))
+                chunk_indices = retry_indices[chunk_idx:chunk_end]
+                chunk_rows = [input_rows[index] for index in chunk_indices]
 
                 chunk_order_keys = [
                     str(row.get(order_key_column) or "").strip()
@@ -3789,30 +3888,31 @@ def search_cmd(
                         additional_filter=filter_text,
                     )
 
-                    for row in chunk_rows:
+                    for row_index in chunk_indices:
+                        row = input_rows[row_index]
                         order_key_val = str(row.get(order_key_column) or "").strip()
                         if not order_key_val:
-                            output_rows.append(row)
                             continue
                         matched_items_list = items_by_order_key.get(order_key_val, [])
                         if not matched_items_list:
-                            output_rows.append(row)
                             continue
-                        output_rows.append(_build_enriched_row(row, matched_items_list))
+                        output_rows[row_index] = _build_enriched_row(row, matched_items_list)
                         matched_count += 1
+                        if retry_unmatched and output_rows[row_index]["uuids"]:
+                            click.echo(f"  Newly matched input row {row_index + 2}: {order_key_column}={order_key_val}; uuids={output_rows[row_index]['uuids']}")
 
-                click.echo(f"Processed rows {chunk_idx + 1} to {chunk_end} of {total_rows}...")
+                click.echo(f"Processed rows {chunk_idx + 1} to {chunk_end} of {len(retry_indices)}...")
 
         # Second pass: retry unmatched rows
-        unmatched_rows = [
-            row for row in output_rows if not str(row.get("uuids") or "").strip()
+        unmatched_indices = [
+            index for index in retry_indices
+            if not str(output_rows[index].get("uuids") or "").strip()
         ]
-        if unmatched_rows and not queryable_mapping:
-            matched_rows = [row for row in output_rows if str(row.get("uuids") or "").strip()]
+        if unmatched_indices and not queryable_mapping:
             unmatched_order_keys = [
-                str(row.get(order_key_column) or "").strip()
-                for row in unmatched_rows
-                if str(row.get(order_key_column) or "").strip()
+                str(output_rows[index].get(order_key_column) or "").strip()
+                for index in unmatched_indices
+                if str(output_rows[index].get(order_key_column) or "").strip()
             ]
             if unmatched_order_keys:
                 click.echo(f"\nSecond pass: retrying {len(unmatched_order_keys)} unmatched order_key(s)...")
@@ -3820,21 +3920,31 @@ def search_cmd(
                     search_api, collection, unmatched_order_keys, chunk_size=100, log_attempts=True,
                     additional_filter=filter_text,
                 )
-                retry_rows: List[Dict[str, Any]] = []
-                for row in unmatched_rows:
+                for row_index in unmatched_indices:
+                    row = output_rows[row_index]
                     order_key_val = str(row.get(order_key_column) or "").strip()
                     if not order_key_val:
-                        retry_rows.append(row)
                         continue
                     matched_items_list = retry_items.get(order_key_val, [])
                     if not matched_items_list:
                         logging.getLogger("eodms_cli").debug(f"No match found in second pass for order_key={order_key_val}")
-                        retry_rows.append(row)
                         continue
-                    retry_rows.append(_build_enriched_row(row, matched_items_list))
+                    output_rows[row_index] = _build_enriched_row(row, matched_items_list)
                     matched_count += 1
-                    click.echo(f"  Matched in second pass: {order_key_val}")
-                output_rows = matched_rows + retry_rows
+                    if retry_unmatched and output_rows[row_index]["uuids"]:
+                        click.echo(f"  Newly matched input row {row_index + 2}: {order_key_column}={order_key_val}; uuids={output_rows[row_index]['uuids']}")
+                    else:
+                        click.echo(f"  Matched in second pass: {order_key_val}")
+
+        if retry_unmatched:
+            newly_matched = sum(
+                bool(str(output_rows[index].get("uuids") or "").strip())
+                for index in retry_indices
+            )
+            click.echo(
+                f"Retry results: {newly_matched} newly matched; "
+                f"{len(retry_indices) - newly_matched} still without UUIDs."
+            )
 
         output_ext = os.path.splitext(str(output))[1].lower()
         output_abs = os.path.abspath(output)
@@ -3969,6 +4079,17 @@ def search_cmd(
             _print_search_progress(progress_count, progress_count, progress_label)
         print()
 
+    if trim_expression is not None:
+        count_before_trim = len(items)
+        try:
+            items = [item for item in items if trim.matches_trim(item, trim_expression)]
+        except ValueError as exc:
+            raise click.ClickException(f"Cannot trim search results: {exc}") from exc
+        click.echo(f"Trimmed {count_before_trim} item(s) to {len(items)}.")
+        if output:
+            save_items_geojson(items, output)
+            return
+
     if not items:
         click.echo("No items found.")
         return
@@ -3999,6 +4120,7 @@ def search_cmd(
 @click.option("--username", "-u", required=False, help="EODMS username.")
 @click.option("--password", "-p", required=False, help="EODMS password.")
 @click.option("--env", "-e", required=False, default="prod",
+              type=click.Choice(["prod", "staging"], case_sensitive=False),
               help='Environment (default: "prod").')
 @click.option("--process_id", "-pi", required=False, default=None,
               help="Processing service ID.")
@@ -4114,7 +4236,7 @@ def order_st_cmd(
                     "(same structure used by legacy order_st / st_request)."
                 )
 
-            rapi_api = EODMSRAPI(username, password)
+            rapi_api = make_rapi(username, password, env)
             submit_json = _safe_rapi_call(rapi_api.order_json, sar_request)
             click.echo(json.dumps(submit_json, indent=2))
 
@@ -4209,6 +4331,7 @@ def order_st_cmd(
 @click.option("--collection", "-c", required=False, default=None,
               help="Collection for --uuid download.")
 @click.option("--env", "-e", required=False, default="prod",
+              type=click.Choice(["prod", "staging"], case_sensitive=False),
               help='Environment for DDS download (default: "prod").')
 @click.option("--order-items", required=False, default=None,
               help="Legacy selector syntax: order:id1,id2|item:id3,id4")
@@ -4496,7 +4619,7 @@ def download_available_cmd(
             "or use --list to list only."
         )
 
-    rapi_api = EODMSRAPI(username, password)
+    rapi_api = make_rapi(username, password, env)
 
     if list_orders:
         if order_id_filter:
