@@ -428,6 +428,63 @@ Grab 20 results from the rcm-ard collection...
 
 Without `--limit`, searches process the requested date range in date windows and follow STAC pagination until all results are collected. The default window is one day; use `--window-days` to choose a larger window (for example, `--window-days 30` for monthly requests when searching across multiple years). The CLI does not request a page size; the server controls page size. Results repeated at date boundaries are deduplicated. Use `--limit` to cap the total number of results.
 
+#### Live search smoke test
+
+Run `py test\search_smoke.py` to discover all anonymously accessible collections
+and their queryables, then exercise type-appropriate CQL2 operators through
+`search`. This sends many live requests and may take a long time. Add
+`--authenticated` to use configured credentials, `--env staging` to select
+staging, or `--collection NAPL` (repeatable) to restrict a run. Use
+`--skip-collections "Radarsat-1-FRED"` to exclude a collection; supply
+comma-separated IDs or repeat the option to exclude multiple collections.
+Use `--sample-size` to increase the number of items inspected for usable values.
+
+The test reports each operation as PASS, FAIL, WARN, or SKIP. HTTP 4xx and 5xx
+responses, malformed sampled timestamps, and items outside advertised temporal
+boundaries are failures; other issues, including unexpected results and network
+errors without an HTTP response, are warnings.
+Only failures cause a nonzero test-result exit code; warning-only runs, including runs with no accessible
+collections, exit successfully. Argument and summary-write errors still exit
+nonzero. In a terminal, PASS is green, FAIL red, WARN magenta, and SKIP yellow.
+Set `NO_COLOR=1` to disable colors. It checks that filters expected to match a
+sampled item return results; where `id` is advertised it also restricts results
+to that sample. Without that restriction, another matching item can satisfy the
+check. Some spatial operators only check that the request is accepted, as
+reported in their output.
+Missing samples and unsupported queryable types are skipped. Pagination passes
+only when an item from a subsequent page is returned; increase
+`--pagination-limit` if necessary. A single-page response is reported as a
+skip, not a pass. Multi-collection search is currently unsupported by this CLI
+and is reported as a skip.
+
+For queryables with advertised enum values, filter literals use only those
+values. Other string queryables use observed values rather than fabricated
+strings, since some collections omit enum metadata. Operators requiring an
+unavailable alternative are skipped. `BETWEEN` is tested only for numeric
+queryables. Ordering comparisons (`<`, `<=`, `>`, `>=`) are skipped for text
+strings but tested for numbers and dates. Known unsupported operators and collection/queryable/operator
+combinations are reported as skips without sending a request. `A_EQUALS`,
+`A_CONTAINS` and `A_OVERLAPS` are skipped for all collections, as are `IS NULL`
+and `IS NOT NULL` checks on `geometry`.
+The `end_datetime` queryable is skipped for all collections.
+
+For each collection, the smoke test checks sampled item timestamps and searches
+for an item before the advertised start and after the advertised end using the
+top-level STAC `datetime` parameter, not the `end_datetime` queryable. Open
+endpoints are warnings; items outside the extent are failures. Each boundary
+search requests at most one item and does not rely on catalog sorting.
+
+Failed and warning search checks include the last request URL, with credentials
+and sensitive query parameters redacted. A URL may be unavailable if no request
+was captured. Sample searches use GET so their URLs include the search parameters.
+Each run also writes a summary with counts and all results grouped
+by status to
+`search_smoke_summary.log` in the current directory, replacing any previous
+summary. Use `--output` for that default, or `--output PATH` to choose another
+file. A summary is written even if catalog discovery fails.
+Press Ctrl+C to stop the entire test; an interrupted run does not overwrite
+the previous summary.
+
 ```bash
 > python eodms_cli.py search -c rcm-ard -l 20 -o rcm.geojson
 

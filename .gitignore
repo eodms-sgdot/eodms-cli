@@ -3,3 +3,7 @@
 !scripts/
 scripts/*
 !scripts/trim.py
+!test/
+test/*
+!test/search_smoke.py
+!test/test_search_smoke.py
