@@ -17,6 +17,11 @@ Some tasks are kept in the CLI because they are occasional or call for human jud
 
 When the CLI uses `eodms-py`, the CLI chooses the messages people see and turns package errors into command-line errors. The CLI handles errors separately for tasks that call their services directly.
 
+Service failures identify the handling context in CLI output: `eodms-py/search`,
+`eodms-py/processes`, `download`, or `eodms-cli`. Wrapped library exceptions use the
+same context label in logs. For example, a failed process listing reports
+`Service error [eodms-py/processes]: ...`.
+
 `eodms-py` does not take over your application's logging by default. If you set up logging for your application, you can include messages from `eodms-py`; its optional logging helpers can set up package logging when you choose to use them.
 
 ## Requirements

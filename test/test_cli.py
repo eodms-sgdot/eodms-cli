@@ -70,6 +70,39 @@ class TestEodmsCli(unittest.TestCase):
             ],
         )
 
+    def test_process_service_error_identifies_eodms_py_processes(self):
+        response_detail = (
+            '{"message": "<html>503 Service Temporarily Unavailable</html>"}'
+        )
+
+        class FailingProcesses:
+            def list_processes(self):
+                raise RuntimeError(f"Request failed [503]: {response_detail}")
+
+        with self.runner.isolated_filesystem(), \
+             patch("eodms_cli.make_processes", return_value=FailingProcesses()), \
+             patch("eodms_cli.EODMS_SERVICE_ERRORS", (RuntimeError,)), \
+             patch.dict(os.environ, {"EODMS_STAGING_DOMAIN": "https://staging.example.com"}):
+            result = self.runner.invoke(
+                cli,
+                [
+                    "process",
+                    "--list",
+                    "--env",
+                    "staging",
+                    "--username",
+                    "user",
+                    "--password",
+                    "pass",
+                ],
+            )
+
+        self.assertEqual(result.exit_code, 2, msg=f"{result.output} {result.exception!r}")
+        self.assertIn(
+            f"Service error [eodms-py/processes]: Request failed [503]: {response_detail}",
+            result.output,
+        )
+
     def test_configure_command_help(self):
         self._assert_help(
             ["configure", "--help"],
@@ -943,6 +976,7 @@ class TestEodmsCli(unittest.TestCase):
             with self.assertRaises(ClickException) as error:
                 _napl_api_request("https://napl.example", "orders", method="POST", payload={})
 
+        self.assertIn("[eodms-cli]", str(error.exception))
         self.assertIn(rejected_uuid, str(error.exception))
 
     def test_napl_order_uses_aaa_token_and_posts_order(self):

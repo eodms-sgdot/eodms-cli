@@ -161,16 +161,21 @@ class _CatalogOutputLogger:
         return getattr(self.logger, name)
 
 
-def handle_service_errors(func):
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        try:
-            return func(*args, **kwargs)
-        except EODMS_SERVICE_ERRORS as exc:
-            logging.getLogger("eodms_cli").error("Service error: %s", exc)
-            raise ServiceError(f"Service error: {exc}") from exc
+def handle_service_errors(source: str):
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            try:
+                return func(*args, **kwargs)
+            except EODMS_SERVICE_ERRORS as exc:
+                logging.getLogger("eodms_cli").error(
+                    "Service error [%s]: %s", source, exc
+                )
+                raise ServiceError(f"Service error [{source}]: {exc}") from exc
 
-    return wrapper
+        return wrapper
+
+    return decorator
 
 
 def _default_config_path() -> str:
@@ -1076,7 +1081,9 @@ def _napl_api_request(service_domain: str, path: str, method: str = "GET",
         status = exc.code
         response_body = exc.read()
     except URLError as exc:
-        raise click.ClickException(f"Could not reach the NAPL order service: {exc.reason}") from exc
+        raise click.ClickException(
+            f"[eodms-cli] Could not reach the NAPL order service: {exc.reason}"
+        ) from exc
 
     try:
         response_data = json.loads(response_body.decode("utf-8")) if response_body else {}
@@ -1092,9 +1099,13 @@ def _napl_api_request(service_domain: str, path: str, method: str = "GET",
         else:
             message = None
         message = message or json.dumps(response_data)
-        raise click.ClickException(f"NAPL order service returned HTTP {status}: {message}")
+        raise click.ClickException(
+            f"[eodms-cli] NAPL order service returned HTTP {status}: {message}"
+        )
     if not isinstance(response_data, dict):
-        raise click.ClickException("NAPL order service returned an unexpected response.")
+        raise click.ClickException(
+            "[eodms-cli] NAPL order service returned an unexpected response."
+        )
     return response_data
 
 
@@ -1130,7 +1141,9 @@ def _user_api_request(service_domain: str, username: str, method: str = "GET",
         response_body = exc.read()
         retry_after = exc.headers.get("Retry-After") if exc.headers else None
     except URLError as exc:
-        raise click.ClickException(f"Could not reach the user profile API: {exc.reason}") from exc
+        raise click.ClickException(
+            f"[eodms-cli] Could not reach the user profile API: {exc.reason}"
+        ) from exc
 
     try:
         response_data = json.loads(response_body.decode("utf-8")) if response_body else {}
@@ -1150,7 +1163,7 @@ def _user_api_request(service_domain: str, username: str, method: str = "GET",
             message = f"{message}. {retry_hint or 'The server did not provide a Retry-After value.'}"
         # Always include full response data for debugging
         full_response = f"Full response: {json.dumps(response_data)}" if isinstance(response_data, dict) else ""
-        error_msg = f"User profile API returned HTTP {status}: {message}"
+        error_msg = f"[eodms-cli] User profile API returned HTTP {status}: {message}"
         if full_response:
             error_msg += f"\n{full_response}"
         raise click.ClickException(error_msg)
@@ -1888,7 +1901,7 @@ def download_dds_item(dds_api, collection: str, item_uuid: str, download_dir: st
         except Exception as exc:
             http_response_code = _extract_http_status_code(exc)
             click.echo(
-                f"DDS download failed: collection={collection}, uuid={item_uuid}, "
+                f"[download] DDS download failed: collection={collection}, uuid={item_uuid}, "
                 f"http_response_code={http_response_code}, error={exc}"
             )
             return _record_dds_retry(
@@ -2085,16 +2098,16 @@ def download_http_cart_directory(
         except HTTPError as exc:
             if exc.code == 401 and not (username and password):
                 raise click.ClickException(
-                    f"HTTP 401 for cart URL '{cart_url}'. Provide --username and --password "
+                    f"[download] HTTP 401 for cart URL '{cart_url}'. Provide --username and --password "
                     "(or configure credentials)."
                 )
 
             errors += 1
-            click.echo(f"Failed to list directory '{current_url}': HTTP {exc.code}")
+            click.echo(f"[download] Failed to list directory '{current_url}': HTTP {exc.code}")
             continue
         except URLError as exc:
             errors += 1
-            click.echo(f"Failed to list directory '{current_url}': {exc}")
+            click.echo(f"[download] Failed to list directory '{current_url}': {exc}")
             continue
 
         child_links = _extract_cart_links(page, current_url)
@@ -2162,7 +2175,7 @@ def download_http_cart_directory(
                     )
             except HTTPError as exc:
                 errors += 1
-                click.echo(f"Failed to download '{link_url}': HTTP {exc.code}")
+                click.echo(f"[download] Failed to download '{link_url}': HTTP {exc.code}")
                 if manifest_file:
                     _record_dds_retry(
                         retry_file=manifest_file,
@@ -2178,7 +2191,7 @@ def download_http_cart_directory(
                     )
             except URLError as exc:
                 errors += 1
-                click.echo(f"Failed to download '{link_url}': {exc}")
+                click.echo(f"[download] Failed to download '{link_url}': {exc}")
                 if manifest_file:
                     _record_dds_retry(
                         retry_file=manifest_file,
@@ -2303,7 +2316,7 @@ def download_public_stac_assets(search_api, collection: str, item_uuid: str, dow
                 )
             raise
         except Exception as exc:
-            click.echo(f"Failed to download asset '{asset_name}': {exc}")
+            click.echo(f"[download] Failed to download asset '{asset_name}': {exc}")
             http_code = _extract_http_status_code(exc)
             if manifest_file:
                 _record_dds_retry(
@@ -3351,7 +3364,7 @@ def user_create_cmd(
             except (UnicodeDecodeError, json.JSONDecodeError):
                 response_data = response_body.decode("utf-8", errors="replace")
             
-            logger.error(f"Account creation failed with HTTP {status}")
+            logger.error(f"[eodms-cli] Account creation failed with HTTP {status}")
             if exc.headers:
                 logger.info(f"Error response headers: {dict(exc.headers)}")
                 request_id = exc.headers.get("X-Request-ID") or exc.headers.get("Request-ID") or exc.headers.get("x-request-id")
@@ -3380,16 +3393,22 @@ def user_create_cmd(
                     except (ValueError, TypeError):
                         pass
             
-            raise click.ClickException(f"User profile API returned HTTP {status}: {message}")
+            raise click.ClickException(
+                f"[eodms-cli] User profile API returned HTTP {status}: {message}"
+            )
         except URLError as exc:
-            raise click.ClickException(f"Could not reach the user profile API: {exc.reason}") from exc
+            raise click.ClickException(
+                f"[eodms-cli] Could not reach the user profile API: {exc.reason}"
+            ) from exc
         
         click.echo("Account created successfully!")
         click.echo(json.dumps(result, indent=2) if isinstance(result, (dict, list)) else result)
     except click.ClickException:
         raise
     except Exception as exc:
-        raise click.ClickException(f"Failed to create account: {exc}") from exc
+        raise click.ClickException(
+            f"[eodms-cli] Failed to create account: {exc}"
+        ) from exc
 
 
 @napl_cmd.command("options")
@@ -3426,7 +3445,7 @@ def napl_options_cmd(aaa_environment: str):
               type=click.Choice(["prod", "staging"], case_sensitive=False),
               help="EODMS environment used for AAA and the service domain (default: prod).")
 @click.option("--yes", is_flag=True, help="Submit without interactive confirmation.")
-@handle_service_errors
+@handle_service_errors("eodms-cli")
 def napl_order_cmd(
     item_uuids: Tuple[str, ...],
     media_type: Optional[str],
@@ -3585,7 +3604,7 @@ def napl_order_cmd(
               help='Environment (default: "prod").')
 @click.option("--anonymous", is_flag=True,
               help="Search anonymously (skip EODMS authentication/authorization).")
-@handle_service_errors
+@handle_service_errors("eodms-py/search")
 def search_cmd(
     username: Optional[str],
     password: Optional[str],
@@ -4152,7 +4171,7 @@ def search_cmd(
               help="Skip existing local files when downloading results (default: enabled).")
 @click.option("--output", "-o", required=False, default=None,
               help="Write JSON response (process details or submit response) to file.")
-@handle_service_errors
+@handle_service_errors("eodms-py/processes")
 def order_st_cmd(
     username: Optional[str],
     password: Optional[str],
@@ -4355,7 +4374,7 @@ def order_st_cmd(
               help="Destination directory for downloads.")
 @click.option("--cart-url", "cart_urls", required=False, multiple=True,
               help="HTTP cart directory URL to recursively download. Can be provided multiple times.")
-@handle_service_errors
+@handle_service_errors("download")
 def download_available_cmd(
     username: Optional[str],
     password: Optional[str],
@@ -4410,7 +4429,7 @@ def download_available_cmd(
                 )
             except click.ClickException as exc:
                 failed_carts += 1
-                click.echo(f"Cart download failed for {cart_url}: {exc}")
+                click.echo(f"[download] Cart download failed for {cart_url}: {exc}")
                 continue
 
             total_downloaded += int(summary.get("downloaded", 0) or 0)
@@ -4418,7 +4437,7 @@ def download_available_cmd(
             total_errors += int(summary.get("errors", 0) or 0)
 
         if failed_carts == len(cart_urls):
-            raise click.ClickException("All cart URL downloads failed.")
+            raise click.ClickException("[download] All cart URL downloads failed.")
 
         click.echo(
             "Cart download summary: "
@@ -4541,7 +4560,7 @@ def download_available_cmd(
                         item_info = future.result()
                     except Exception as exc:
                         click.echo(
-                            f"DDS download failed: collection={work_collection}, "
+                            f"[download] DDS download failed: collection={work_collection}, "
                             f"uuid={work_uuid}, error={exc}"
                         )
                         dds_no_download_count += 1
