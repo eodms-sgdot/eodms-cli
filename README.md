@@ -575,6 +575,7 @@ Detected repeated page token during pagination; stopping to avoid an infinite lo
 Found 10 items (limited to 1000)
 Found 10 item(s).
 Saved 10 item(s) to may-ottawa.geojson
+```
 
 ### NAPL Orders
 
@@ -710,7 +711,7 @@ There it goes!
 
 ### Process
 
-Ok, let us instead now pre-process this scene. What processes are available?
+Now pre-process this scene. What processes are available?
 
 ```bash
 > python eodms_cli.py process --list_processes                                           
